@@ -59,6 +59,18 @@ const unb64url = (s) => {
   return new TextDecoder().decode(bytes);
 };
 
+/** 拆分咪咕 raw ID：<版权号>_<b64url歌名>。注意 parseTrackId 已去掉 mg_ 前缀；b64url 含 '_'，只切第一个下划线 */
+function parseMiguId(raw) {
+  const i = String(raw).indexOf('_');
+  const copyrightId = i < 0 ? String(raw) : String(raw).slice(0, i);
+  const enc = i < 0 ? '' : String(raw).slice(i + 1); // b64url 里的 '_' 原样保留
+  return { copyrightId, name: enc ? unb64url(enc) : '' };
+}
+
+// 咪咕解析上游（oiapi）对连续请求会限流，缓存成功结果 5 分钟，减少重复打上游
+const MG_CACHE = new Map();
+const MG_CACHE_TTL = 5 * 60 * 1000;
+
 /** 酷狗 ID 里编码歌名+歌手：解析接口在 Cloudflare 出口常被限流，需要自解释以便跨平台回退 */
 const kgId = (hash, title, artist) => `kg_${hash}_${b64url(`${clean(title)}|${clean(artist)}`)}`;
 
@@ -956,31 +968,52 @@ const PLATFORMS = {
     },
 
     async stream(raw, quality) {
-      const [copyrightId, encName] = String(raw).split('_');
-      const name = encName ? unb64url(encName) : '';
+      const { copyrightId, name } = parseMiguId(raw);
       const br = { '128k': 'PQ', '320k': 'HQ', flac: 'SQ' }[quality] || 'HQ';
+      // oiapi 只认歌名主干：去掉括号/feat./Remastered 等后缀再搜，否则搜不到
+      const mainName = String(name)
+        .replace(/[（(][^）)]*[）)]/g, '')
+        .replace(/\bfeat\.?\b.*$/i, '')
+        .trim() || name;
+      const ck = `${mainName}|${br}`;
+      const hit = MG_CACHE.get(ck);
+      if (hit && Date.now() - hit.t < MG_CACHE_TTL) return hit.url;
+
       const d = await jget(
-        `https://oiapi.net/api/MiGu_Music?msg=${encodeURIComponent(name)}&br=${br}&n=1`
+        `https://oiapi.net/api/MiGu_Music?msg=${encodeURIComponent(mainName)}&br=${br}&n=1`
       );
       const data = d?.data;
       if (!data?.url) throw new Error('咪咕解析失败');
+
+      let ok = false;
       // 版权号一致 → 直接放行
       if (!copyrightId || !data.copyrightId || String(data.copyrightId) === String(copyrightId)) {
-        return data.url;
+        ok = true;
+      } else {
+        // 版权号不同：榜单/歌单版本常带括号/Remastered 后缀，解析接口按歌名搜同曲。
+        // 只要歌名主干一致或互相包含就放行（宁可版本略有差异，也不要弹「不支持」）。
+        const norm = (s) =>
+          String(s || '')
+            .replace(/[（(][^）)]*[）)]/g, '')
+            .replace(/\b(remastered|live|version|inst|伴奏|现场版)\b/gi, '')
+            .replace(/[\s\-_'’]/g, '')
+            .toLowerCase();
+        const a = norm(mainName);
+        const b = norm(data.song);
+        if (a && b && (a === b || a.includes(b) || b.includes(a))) ok = true;
+        // 歌名差一个字（如「愿与愁」/「爱与愁」）视为近名同曲，一并放行
+        if (!ok && a && b && a.length === b.length && a.length <= 12) {
+          let diff = 0;
+          for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+          if (diff === 1) ok = true;
+        }
       }
-      // 版权号不同：榜单/歌单常带括号后缀（如「xx（现场版）」），解析接口按主干匹配。
-      // 若去掉括号后歌名主干一致，视为同一首歌放行；否则拒绝，避免串歌。
-      const norm = (s) =>
-        String(s || '')
-          .replace(/[（(][^）)]*[）)]/g, '')
-          .replace(/\s+/g, '')
-          .toLowerCase();
-      if (data.song && norm(data.song) === norm(name)) return data.url;
-      throw new Error('咪咕版权不匹配（疑似串歌）');
+      if (!ok) throw new Error('咪咕版权不匹配（疑似串歌）');
+      MG_CACHE.set(ck, { url: data.url, t: Date.now() });
+      return data.url;
     },
     async lyrics(raw) {
-      const [copyrightId, encName] = String(raw).split('_');
-      const name = encName ? unb64url(encName) : '';
+      const { copyrightId, name } = parseMiguId(raw);
       const sw = encodeURIComponent('{"song":1,"album":0,"singer":0,"tagSong":0,"mvSong":0,"bestShow":0,"songlist":0}');
       const d = await jget(
         `https://app.c.nf.migu.cn/MIGUM2.0/v1.0/content/search_all.do?text=${encodeURIComponent(
