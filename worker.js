@@ -271,6 +271,25 @@ function kgRankTrack(s) {
   };
 }
 
+/** 咪咕曲目映射：榜单/歌单接口字段与搜索接口不同，统一成 ID=mg_{copyrightId}_{b64url(歌名)} */
+function mgTrack(s) {
+  const title = clean(s.songName || s.name || s.txt);
+  const artists = s.singerList || s.singers || [];
+  const artist = artists.map((a) => clean(a.name || a.artist)).filter(Boolean).join(' / ');
+  const cover = s.img1 || s.img2 || s.img3 || s.img || '';
+  // 歌单接口的图片是 /data/oss/... 相对路径，补成完整域名
+  const artwork = cover.startsWith('/') ? `https://d.musicapp.migu.cn${cover}` : cover;
+  return {
+    id: `mg_${s.copyrightId || s.contentId || ''}_${b64url(title)}`,
+    title,
+    artist,
+    album: clean(s.album),
+    duration: Number(s.duration) ? Number(s.duration) : null,
+    artworkUrl: httpsUrl(artwork),
+    albumId: s.albumId ? `mg_${s.albumId}` : null,
+  };
+}
+
 /** 已映射好的曲目数组 → 按条目偏移切片翻页 */
 function pageOf(tracks, cursor) {
   const begin = Math.max(0, parseInt(cursor || '0', 10) || 0);
@@ -302,6 +321,10 @@ function randomOffset(total) {
 const WY_REF = { Referer: 'https://music.163.com/', Cookie: 'appver=2.0.2' };
 const QQ_REF = { Referer: 'https://y.qq.com/' };
 const KG_REF = { Referer: 'https://www.kugou.com/' };
+const MG_REF = {
+  'User-Agent': 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
+  Referer: 'https://music.migu.cn/',
+};
 
 const PLATFORMS = {
   /* ---------------- 网易云 ---------------- */
@@ -830,6 +853,7 @@ const PLATFORMS = {
     name: '咪咕音乐',
     qualities: ['128k', '320k', 'flac'],
     hasLyrics: true,
+    sections: ['recommendedSongs', 'hotSongs', 'newSongs', 'soaringSongs', 'playlists'],
     async search(q, page) {
       const sw = encodeURIComponent(
         '{"song":1,"album":0,"singer":0,"tagSong":0,"mvSong":0,"bestShow":1,"songlist":0}'
@@ -855,6 +879,82 @@ const PLATFORMS = {
         nextPage: page * PAGE_SIZE < total && list.length ? page + 1 : null,
       };
     },
+
+    /** 咪咕官方榜单目录 → 发现页分区（全网热歌榜 / 抖音热歌榜 / 免费热歌榜 …） */
+    async discoverSongs(section, cursor) {
+      const RANK = {
+        recommendedSongs: '83048887', // 全网热歌榜
+        hotSongs: '83049014', // 抖音热歌榜
+        newSongs: '83048867', // 免费热歌榜
+        soaringSongs: '83048887', // 飙升榜缺省用全网热歌榜（咪咕榜单目录无飙升榜时兜底）
+      };
+      const rankId = RANK[section] || RANK.recommendedSongs;
+      const begin = section === 'randomSongs' ? randomOffset(50) : Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const pageNo = Math.floor(begin / PAGE_SIZE) + 1;
+      const d = await jget(
+        `https://app.c.nf.migu.cn/bmw/rank/rank-info/v1.0?pageNo=${pageNo}&rankId=${rankId}`,
+        { headers: MG_REF },
+        10000
+      );
+      let all = (d?.data?.contents || []).map((item) => {
+        let s = {};
+        try { s = JSON.parse(item.songData || '{}'); } catch {}
+        return mgTrack({ ...s, img: item.img || s.img1 });
+      });
+      if (section === 'randomSongs') return { tracks: all, nextCursor: null };
+      const total = Number(d?.data?.totalCount || all.length);
+      return {
+        tracks: all,
+        nextCursor: all.length && begin + all.length < total ? String(begin + all.length) : null,
+      };
+    },
+
+    /** 推荐歌单：咪咕没有独立歌单广场，用分类关键词搜歌单（华语/流行/民谣…）分页滚动 */
+    async discoverPlaylists(cursor) {
+      const CATS = ['华语', '流行', '经典', '民谣', '摇滚', '古风', '治愈', '说唱'];
+      const pn = Math.max(1, parseInt(cursor || '1', 10) || 1);
+      const cat = CATS[(pn - 1) % CATS.length];
+      const sw = encodeURIComponent('{"song":0,"album":0,"singer":0,"tagSong":0,"mvSong":0,"songlist":1,"bestShow":1}');
+      const d = await jget(
+        `http://pd.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do?ua=Android_migu&version=5.0.1&text=${encodeURIComponent(cat)}&pageNo=${pn}&pageSize=${PAGE_SIZE}&searchSwitch=${sw}`,
+        { headers: MG_REF },
+        10000
+      );
+      const list = d?.songListResultData?.result || [];
+      return {
+        playlists: list.map((p) => {
+          const cover = p.musicListPicUrl || (p.imgItems || []).map((i) => i.img).find(Boolean) || '';
+          return {
+            id: `mg_${p.id}`,
+            title: clean(p.name),
+            curator: clean(p.userName || p.ownerName),
+            description: null,
+            trackCount: p.musicNum ? Number(p.musicNum) : null,
+            artworkUrl: httpsUrl(cover),
+          };
+        }),
+        nextCursor: list.length ? String(pn + 1) : null,
+      };
+    },
+
+    /** 歌单曲目：MIGUM3 接口按页码翻页 */
+    async playlistTracks(id, cursor) {
+      const begin = Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const pageNo = Math.floor(begin / PAGE_SIZE) + 1;
+      const d = await jget(
+        `https://app.c.nf.migu.cn/MIGUM3.0/resource/playlist/song/v2.0?pageNo=${pageNo}&pageSize=${PAGE_SIZE}&playlistId=${id}`,
+        { headers: MG_REF },
+        10000
+      );
+      if (d?.code && d.code !== '000000') throw new Error(d.info || '歌单读取失败');
+      const all = (d?.data?.songList || []).map(mgTrack);
+      const total = Number(d?.data?.totalCount || all.length);
+      return {
+        tracks: all,
+        nextCursor: all.length && begin + all.length < total ? String(begin + all.length) : null,
+      };
+    },
+
     async stream(raw, quality) {
       const [copyrightId, encName] = String(raw).split('_');
       const name = encName ? unb64url(encName) : '';
@@ -863,10 +963,20 @@ const PLATFORMS = {
         `https://oiapi.net/api/MiGu_Music?msg=${encodeURIComponent(name)}&br=${br}&n=1`
       );
       const data = d?.data;
-      if (data?.url && (!copyrightId || !data.copyrightId || String(data.copyrightId) === String(copyrightId))) {
+      if (!data?.url) throw new Error('咪咕解析失败');
+      // 版权号一致 → 直接放行
+      if (!copyrightId || !data.copyrightId || String(data.copyrightId) === String(copyrightId)) {
         return data.url;
       }
-      throw new Error('咪咕解析失败或版权不匹配');
+      // 版权号不同：榜单/歌单常带括号后缀（如「xx（现场版）」），解析接口按主干匹配。
+      // 若去掉括号后歌名主干一致，视为同一首歌放行；否则拒绝，避免串歌。
+      const norm = (s) =>
+        String(s || '')
+          .replace(/[（(][^）)]*[）)]/g, '')
+          .replace(/\s+/g, '')
+          .toLowerCase();
+      if (data.song && norm(data.song) === norm(name)) return data.url;
+      throw new Error('咪咕版权不匹配（疑似串歌）');
     },
     async lyrics(raw) {
       const [copyrightId, encName] = String(raw).split('_');
@@ -982,7 +1092,7 @@ function buildManifest(env) {
     service: {
       id: 'mireo-5in1',
       name: '五平台聚合音源',
-      description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 五频道聚合，L1 + 歌词',
+      description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 五频道聚合，L1 + 歌词 + 榜单与歌单',
       homepage: 'https://github.com/',
     },
     channels,
