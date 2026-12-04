@@ -86,6 +86,19 @@ function parseFsId(raw) {
 /** 5sing 接口只支持 http（https 返回空），沿用项目既有 http 子请求方式 */
 const FS_SEARCH = 'http://search.5sing.kugou.com/home/json';
 const FS_API = 'http://mobileapi.5sing.kugou.com/song';
+const FS_RANK = 'http://mobileapi.5sing.kugou.com/rank';
+/** 5sing 榜单曲目映射：SN=歌名、SK=yc/fc/bz 类型、user.NN=歌手、user.I=头像（均无时长字段） */
+function fsRankTrack(s) {
+  return {
+    id: fsId(s.ID, s.SK || 'yc'),
+    title: clean(s.SN),
+    artist: clean(s.user?.NN),
+    album: null,
+    duration: null,
+    artworkUrl: httpsUrl(s.user?.I),
+    albumId: null,
+  };
+}
 
 async function req(url, opt = {}, timeout = TIMEOUT) {
   const ac = new AbortController();
@@ -1047,6 +1060,7 @@ const PLATFORMS = {
     name: '5sing音乐',
     qualities: ['128k', '320k'],
     hasLyrics: true,
+    sections: ['recommendedSongs', 'hotSongs', 'newSongs', 'soaringSongs', 'randomSongs', 'playlists'],
     async search(q, page) {
       // 5sing 搜索接口无签名；page 从 1 开始
       const u = `${FS_SEARCH}?keyword=${encodeURIComponent(q)}&sort=1&page=${page}&filter=0&type=0`;
@@ -1072,6 +1086,77 @@ const PLATFORMS = {
           };
         }),
         nextPage: hasNext ? page + 1 : null,
+      };
+    },
+
+    /**
+     * 5sing 发现页：官方榜单（原创 yc / 翻唱 fc / 伴奏 bz）。
+     * 每榜 count=100，pagesize=30，按 begin 偏移翻页，cursor 稳定。
+     */
+    async discoverSongs(section, cursor) {
+      const RANK = {
+        recommendedSongs: 'yc', // 原创榜
+        hotSongs: 'fc', // 翻唱榜
+        newSongs: 'bz', // 伴奏榜
+        soaringSongs: 'yc', // 无飙升榜，用原创榜兜底
+      };
+      const rankId = section === 'randomSongs'
+        ? ['yc', 'fc', 'bz'][Math.floor(Math.random() * 3)]
+        : RANK[section] || RANK.recommendedSongs;
+      const begin = section === 'randomSongs'
+        ? randomOffset(70)
+        : Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const pageindex = Math.floor(begin / PAGE_SIZE) + 1;
+      const d = await jget(
+        `${FS_RANK}/detail?id=${rankId}&pageindex=${pageindex}&pagesize=${PAGE_SIZE}&version=1&songfields=ID,SN,SK&userfields=ID,NN,I`,
+        { headers: { Referer: 'http://5sing.kugou.com/' } },
+        10000
+      );
+      const songs = d?.data?.songs || [];
+      if (section === 'randomSongs') return { tracks: songs.map(fsRankTrack), nextCursor: null };
+      const total = Number(d?.data?.count || songs.length);
+      return {
+        tracks: songs.map(fsRankTrack),
+        nextCursor: songs.length && begin + songs.length < total ? String(begin + songs.length) : null,
+      };
+    },
+
+    /** 推荐歌单：5sing 歌单广场接口已 502，用三个官方榜单伪装成歌单，点进去是榜单曲目 */
+    async discoverPlaylists(cursor) {
+      const RANKS = [
+        { id: 'yc', name: '5sing原创榜', cover: 'https://5sstatic.kugou.com/images/mobile_rank/2016-3-8/yc.png' },
+        { id: 'fc', name: '5sing翻唱榜', cover: 'https://5sstatic.kugou.com/images/mobile_rank/2016-3-8/fc.png' },
+        { id: 'bz', name: '5sing伴奏榜', cover: 'https://5sstatic.kugou.com/images/mobile_rank/2016-3-8/bz.png' },
+      ];
+      return {
+        playlists: RANKS.map((r) => ({
+          id: `fs_rank_${r.id}`,
+          title: r.name,
+          curator: '5sing音乐',
+          description: null,
+          trackCount: 100,
+          artworkUrl: r.cover,
+        })),
+        nextCursor: null,
+      };
+    },
+
+    /** 榜单「歌单」曲目：id 形如 fs_rank_yc / fs_rank_fc / fs_rank_bz */
+    async playlistTracks(id, cursor) {
+      const rankId = String(id).replace(/^rank_/, '') || 'yc';
+      if (!['yc', 'fc', 'bz'].includes(rankId)) return { tracks: [], nextCursor: null };
+      const begin = Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const pageindex = Math.floor(begin / PAGE_SIZE) + 1;
+      const d = await jget(
+        `${FS_RANK}/detail?id=${rankId}&pageindex=${pageindex}&pagesize=${PAGE_SIZE}&version=1&songfields=ID,SN,SK&userfields=ID,NN,I`,
+        { headers: { Referer: 'http://5sing.kugou.com/' } },
+        10000
+      );
+      const songs = d?.data?.songs || [];
+      const total = Number(d?.data?.count || songs.length);
+      return {
+        tracks: songs.map(fsRankTrack),
+        nextCursor: songs.length && begin + songs.length < total ? String(begin + songs.length) : null,
       };
     },
 
