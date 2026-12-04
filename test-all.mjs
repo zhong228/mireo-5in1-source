@@ -1,5 +1,5 @@
 const BASE = 'http://127.0.0.1:8787';
-const CH = ['wy', 'kg', 'kw', 'tx', 'mg'];
+const CH = ['wy', 'kg', 'kw', 'tx', 'mg', 'fs'];
 
 const get = async (u) => {
   const r = await fetch(BASE + u);
@@ -14,7 +14,8 @@ for (const ch of CH) {
   if (!t) { console.log('  !! 无结果', JSON.stringify(s.d).slice(0, 200)); continue; }
   console.log(`  ${t.id} | ${t.title} | ${t.artist} | ${t.album} | ${t.duration}s | art=${!!t.artworkUrl}`);
 
-  for (const q of ['320k', 'flac']) {
+  const qs = ch === 'fs' ? ['320k', '128k'] : ['320k', 'flac'];
+  for (const q of qs) {
     const st = await get(`/v1/channels/${ch}/tracks/${encodeURIComponent(t.id)}/stream?quality=${q}`);
     if (st.d?.url) {
       const rr = await fetch(st.d.url, { headers: { Range: 'bytes=0-1023' } }).catch(e => ({ status: 'ERR ' + e.message, headers: new Map() }));

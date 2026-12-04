@@ -1,7 +1,7 @@
 /**
- * Mireo Open Source API v1 — 五平台聚合音源（Cloudflare Workers 单文件实现）
+ * Mireo Open Source API v1 — 六平台聚合音源（Cloudflare Workers 单文件实现）
  *
- * 支持频道：网易云(wy) / 酷狗(kg) / 酷我(kw) / QQ(tx) / 咪咕(mg)
+ * 支持频道：网易云(wy) / 酷狗(kg) / 酷我(kw) / QQ(tx) / 咪咕(mg) / 5sing(fs)
  * 实现能力：L1 全量（manifest / search / stream）+ L2 lyrics
  *
  * 部署：wrangler deploy  或 直接把本文件贴进 Cloudflare 控制台的 Worker 编辑器
@@ -73,6 +73,19 @@ const MG_CACHE_TTL = 5 * 60 * 1000;
 
 /** 酷狗 ID 里编码歌名+歌手：解析接口在 Cloudflare 出口常被限流，需要自解释以便跨平台回退 */
 const kgId = (hash, title, artist) => `kg_${hash}_${b64url(`${clean(title)}|${clean(artist)}`)}`;
+
+/** 5sing ID：fs_{songid}_{typeEname}，typeEname ∈ yc(原创)/fc(翻唱)/bz(伴奏) */
+const fsId = (songid, typeEname) => `fs_${songid}_${typeEname || 'yc'}`;
+function parseFsId(raw) {
+  const i = String(raw).lastIndexOf('_');
+  return {
+    songid: i < 0 ? String(raw) : String(raw).slice(0, i),
+    songtype: i < 0 ? 'yc' : String(raw).slice(i + 1) || 'yc',
+  };
+}
+/** 5sing 接口只支持 http（https 返回空），沿用项目既有 http 子请求方式 */
+const FS_SEARCH = 'http://search.5sing.kugou.com/home/json';
+const FS_API = 'http://mobileapi.5sing.kugou.com/song';
 
 async function req(url, opt = {}, timeout = TIMEOUT) {
   const ac = new AbortController();
@@ -1028,6 +1041,70 @@ const PLATFORMS = {
       return { text: await r.text() };
     },
   },
+
+  /* ---------------- 5sing（原创/翻唱/伴奏） ---------------- */
+  fs: {
+    name: '5sing音乐',
+    qualities: ['128k', '320k'],
+    hasLyrics: true,
+    async search(q, page) {
+      // 5sing 搜索接口无签名；page 从 1 开始
+      const u = `${FS_SEARCH}?keyword=${encodeURIComponent(q)}&sort=1&page=${page}&filter=0&type=0`;
+      const d = await jget(u, { headers: { Referer: 'http://5sing.kugou.com/' } }, 10000);
+      const list = d?.list || [];
+      // 每页固定 10 条；用 pageInfo.totalPages 精确判断是否有下一页
+      const totalPages = Number(d?.pageInfo?.totalPages || 0);
+      const hasNext = totalPages > 0 ? page < totalPages : list.length >= 10;
+      return {
+        tracks: list.map((s) => {
+          const title = clean(s.songName);
+          const artist = clean(s.singer || s.originSinger || s.nickName);
+          const sec = s.songSize > 0 ? Math.round((s.songSize * 8) / 320000) : null;
+          return {
+            id: fsId(s.songId, s.typeEname),
+            title,
+            artist,
+            album: null,
+            duration: sec,
+            // 搜索结果不带封面字段，留空避免 http 图片被 iOS ATS 拦截
+            artworkUrl: null,
+            albumId: null,
+          };
+        }),
+        nextPage: hasNext ? page + 1 : null,
+      };
+    },
+
+    async stream(raw, quality) {
+      const { songid, songtype } = parseFsId(raw);
+      const d = await jget(
+        `${FS_API}/getSongUrl?songid=${encodeURIComponent(songid)}&songtype=${encodeURIComponent(songtype)}`,
+        { headers: { Referer: 'http://5sing.kugou.com/' } },
+        10000
+      );
+      if (Number(d?.code) !== 1000 || !d?.data) throw new Error('5sing 取流失败');
+      const data = d.data;
+      // SQ=320k / HQ=192k / LQ=128k，均 mp3；按档位择优，缺失则回退
+      const pick =
+        quality === '320k'
+          ? data.squrl || data.hqurl || data.lqurl
+          : data.lqurl || data.hqurl || data.squrl;
+      if (!pick) throw new Error('5sing 无可用音频直链');
+      // 直链已是 https 的 kugou CDN，无需 followFinal
+      return pick;
+    },
+
+    async lyrics(raw) {
+      const { songid, songtype } = parseFsId(raw);
+      const d = await jget(
+        `${FS_API}/newget?songid=${encodeURIComponent(songid)}&songtype=${encodeURIComponent(songtype)}`,
+        { headers: { Referer: 'http://5sing.kugou.com/' } },
+        10000
+      );
+      const text = String(d?.data?.dynamicWords || '');
+      return { text };
+    },
+  },
 };
 
 /** 跟随 302，拿到最终 CDN 直链（Mireo 要求音频地址直接支持 Range 206） */
@@ -1124,8 +1201,8 @@ function buildManifest(env) {
     protocolVersion: '1.0',
     service: {
       id: 'mireo-5in1',
-      name: '五平台聚合音源',
-      description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 五频道聚合，L1 + 歌词 + 榜单与歌单',
+      name: '六平台聚合音源',
+      description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 / 5sing 六频道聚合，L1 + 歌词 + 榜单与歌单',
       homepage: 'https://github.com/',
     },
     channels,
