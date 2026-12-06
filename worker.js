@@ -1,7 +1,7 @@
 /**
- * Mireo Open Source API v1 — 六平台聚合音源（Cloudflare Workers 单文件实现）
+ * Mireo Open Source API v1 — 七平台聚合音源（Cloudflare Workers 单文件实现）
  *
- * 支持频道：网易云(wy) / 酷狗(kg) / 酷我(kw) / QQ(tx) / 咪咕(mg) / 5sing(fs)
+ * 支持频道：网易云(wy) / 酷狗(kg) / 酷我(kw) / QQ(tx) / 咪咕(mg) / 5sing(fs) / Audius(ad)
  * 实现能力：L1 全量（manifest / search / stream）+ L2 lyrics
  *
  * 部署：wrangler deploy  或 直接把本文件贴进 Cloudflare 控制台的 Worker 编辑器
@@ -88,6 +88,23 @@ function parseFsId(raw) {
     songtype: i < 0 ? 'yc' : String(raw).slice(i + 1) || 'yc',
   };
 }
+/** Audius 公开 API（去中心化音乐平台，免登录、音频在 Cloudflare R2 上，支持 Range 206） */
+const AD_API = 'https://api.audius.co/v1';
+const AD_APP = 'mireo';
+/** Audius 曲目映射：duration 是秒，artwork 给 150/480/1000 三档完整 https URL */
+function adTrack(t) {
+  const art = t?.artwork || {};
+  return {
+    id: `ad_${t.id}`,
+    title: clean(t.title),
+    artist: clean(t.user?.name),
+    album: null,
+    duration: Number(t.duration) ? Number(t.duration) : null,
+    artworkUrl: httpsUrl(art['480x480'] || art['150x150']),
+    albumId: null,
+  };
+}
+
 /** 5sing 接口只支持 http（https 返回空），沿用项目既有 http 子请求方式 */
 const FS_SEARCH = 'http://search.5sing.kugou.com/home/json';
 const FS_API = 'http://mobileapi.5sing.kugou.com/song';
@@ -1226,6 +1243,108 @@ const PLATFORMS = {
       return { text };
     },
   },
+
+  /* ---------------- Audius（去中心化音乐平台） ---------------- */
+  ad: {
+    name: 'Audius音乐',
+    qualities: ['128k'],
+    hasLyrics: false,
+    sections: ['recommendedSongs', 'hotSongs', 'newSongs', 'soaringSongs', 'randomSongs', 'playlists'],
+    async search(q, page) {
+      // Audius 公开搜索：offset 分页，每页 PAGE_SIZE，无签名免登录
+      const offset = (page - 1) * PAGE_SIZE;
+      const d = await jget(
+        `${AD_API}/tracks/search?query=${encodeURIComponent(q)}&app_name=${AD_APP}&limit=${PAGE_SIZE}&offset=${offset}`,
+        {},
+        12000
+      );
+      const list = d?.data || [];
+      return {
+        tracks: list.map(adTrack),
+        nextPage: list.length >= PAGE_SIZE ? page + 1 : null,
+      };
+    },
+
+    /**
+     * Audius 发现页：官方 trending（week/month/allTime）。
+     * 各标准分区映射到不同时间窗，randomSongs 随机取一段。
+     */
+    async discoverSongs(section, cursor) {
+      const TIME = {
+        recommendedSongs: 'week',
+        hotSongs: 'allTime',
+        newSongs: 'week',
+        soaringSongs: 'month',
+      };
+      const time = TIME[section] || 'week';
+      const d = await jget(
+        `${AD_API}/tracks/trending?app_name=${AD_APP}&limit=100&time=${time}`,
+        {},
+        12000
+      );
+      const all = (d?.data || []).map(adTrack).filter((t) => t.title);
+      if (section === 'randomSongs') {
+        const start = Math.floor(Math.random() * Math.max(1, all.length - PAGE_SIZE + 1));
+        return { tracks: all.slice(start, start + PAGE_SIZE), nextCursor: null };
+      }
+      // trending 最多 100 条，按 cursor 偏移分页
+      const begin = Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const tracks = all.slice(begin, begin + PAGE_SIZE);
+      return {
+        tracks,
+        nextCursor: tracks.length && begin + tracks.length < all.length ? String(begin + tracks.length) : null,
+      };
+    },
+
+    /** 推荐歌单：Audius 官方 trending playlists（week） */
+    async discoverPlaylists(cursor) {
+      const d = await jget(
+        `${AD_API}/playlists/trending?app_name=${AD_APP}&limit=30&time=week`,
+        {},
+        12000
+      );
+      const list = (d?.data || []).filter((p) => p.playlist_name);
+      const begin = Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const slice = list.slice(begin, begin + 20);
+      const playlists = slice.map((p) => {
+        const art = p.artwork || {};
+        return {
+          id: `ad_${p.id}`,
+          title: clean(p.playlist_name),
+          curator: clean(p.user?.name),
+          description: clean(p.description),
+          trackCount: Number(p.track_count) || (p.tracks || []).length || 0,
+          artworkUrl: httpsUrl(art['480x480'] || art['150x150']),
+        };
+      });
+      return {
+        playlists,
+        nextCursor: begin + slice.length < list.length ? String(begin + slice.length) : null,
+      };
+    },
+
+    /** 歌单曲目：id 形如 ad_{playlistId}，读 playlist 内嵌的 tracks */
+    async playlistTracks(id, cursor) {
+      const d = await jget(`${AD_API}/playlists/${encodeURIComponent(id)}?app_name=${AD_APP}`, {}, 12000);
+      const pl = Array.isArray(d?.data) ? d.data[0] : d?.data;
+      const list = (pl?.tracks || []).map(adTrack).filter((t) => t.title);
+      const begin = Math.max(0, parseInt(cursor || '0', 10) || 0);
+      const tracks = list.slice(begin, begin + PAGE_SIZE);
+      return {
+        tracks,
+        nextCursor: begin + tracks.length < list.length ? String(begin + tracks.length) : null,
+      };
+    },
+
+    async stream(raw, quality) {
+      // Audius stream 端点会两级 302 到 Cloudflare R2 / creator node 的带签名直链
+      // （支持 Range 206、签名约 2 小时有效）。每次点播重新解析、不缓存 URL。
+      // 两跳重定向偶发较慢，用较长超时显式跟随；失败则保留原始地址兜底（播放器一般也能跟随 302）。
+      const u = `${AD_API}/tracks/${encodeURIComponent(raw)}/stream?app_name=${AD_APP}`;
+      // 少数 UGC 曲目的上游 CID/签名本身失效（creator node 403），重试也救不回，故不重试
+      return await followRedirects(u);
+    },
+  },
 };
 
 /** 跟随 302，拿到最终 CDN 直链（Mireo 要求音频地址直接支持 Range 206） */
@@ -1236,6 +1355,26 @@ async function followFinal(url) {
     if (r.status === 206 || r.status === 200) return url;
   } catch {}
   return url;
+}
+
+/** 手动分步跟随重定向：某些上游（Audius）有两级 302/307，fetch 自动跟随整体易超时，
+ *  手动逐跳读 Location 更稳；返回最终 URL，失败则退回原始 URL。 */
+async function followRedirects(url, maxHops = 4) {
+  let cur = url;
+  try {
+    for (let i = 0; i < maxHops; i++) {
+      const r = await req(
+        cur,
+        { headers: { Range: 'bytes=0-1' }, redirect: 'manual' },
+        12000
+      );
+      const loc = r.headers.get('location');
+      if (r.status >= 200 && r.status < 300 && !loc) return r.url || cur;
+      if (!loc) return cur;
+      cur = new URL(loc, cur).toString();
+    }
+  } catch {}
+  return cur;
 }
 
 /** 探测远端文件总长度（读 Content-Range 的 total） */
@@ -1322,8 +1461,8 @@ function buildManifest(env) {
     protocolVersion: '1.0',
     service: {
       id: 'mireo-5in1',
-      name: '六平台聚合音源',
-      description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 / 5sing 六频道聚合，L1 + 歌词 + 榜单与歌单',
+      name: '七平台聚合音源',
+      description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 / 5sing / Audius 七频道聚合，L1 + 歌词 + 榜单与歌单',
       homepage: 'https://github.com/',
     },
     channels,
