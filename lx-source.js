@@ -1,6 +1,6 @@
 /**
- * @name 聚合音源-七平台
- * @description 网易云/酷狗/酷我/QQ/咪咕，复用自建音源取流
+ * @name 消遣音源
+ * @description 网易云/酷狗/酷我/QQ/咪咕 五平台聚合，复用自建音源取流
  * @version 1.0.0
  * @author zhong228
  * @homepage https://github.com/zhong228/mireo-5in1-source
