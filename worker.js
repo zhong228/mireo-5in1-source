@@ -1432,6 +1432,34 @@ async function crossResolve(songmid, quality) {
 }
 
 /* ------------------------------------------------------------------ */
+/* 洛雪音乐（LX Music）自定义源适配                                     */
+/* ------------------------------------------------------------------ */
+
+/** 洛雪脚本模板：本 Worker 同时充当洛雪自定义源服务器。
+ *  脚本为薄适配层，把 {source,音质,songmid,歌名} 发给 /lx/url；
+ *  ID 构造、b64url、音质回退全部在本 Worker 完成（脚本环境无 btoa）。 */
+const LX_SOURCE_TPL = "/**\n * @name 聚合音源-七平台\n * @description 网易云/酷狗/酷我/QQ/咪咕，复用自建音源取流\n * @version 1.0.0\n * @author zhong228\n * @homepage https://github.com/zhong228/mireo-5in1-source\n */\n;(function () {\n  const { EVENT_NAMES, request, on, send } = globalThis.lx\n  // __BASE_URL__ 由服务端在返回脚本时替换为实际 Worker 地址\n  const BASE = '__BASE_URL__'\n\n  const httpJson = (url) => new Promise((resolve, reject) => {\n    request(url, { method: 'GET', timeout: 15000 }, (err, resp) => {\n      if (err) return reject(err)\n      let body = resp && resp.body\n      if (typeof body === 'string') {\n        try { body = JSON.parse(body) } catch (e) { return reject(e) }\n      }\n      if (!body || !body.url) return reject(new Error(body && body.error ? (body.error.message || '解析失败') : '无播放地址'))\n      resolve(body.url)\n    })\n  })\n\n  // 洛雪音质 -> 我们 Worker 的音质档\n  const qmap = (t) => (t === 'flac24bit' ? 'flac' : (t || '320k'))\n  const enc = (s) => encodeURIComponent(String(s == null ? '' : s))\n  // 宽容提取各平台 ID：洛雪各源 musicInfo 字段名不完全一致\n  const pick = (m, keys) => {\n    for (const k of keys) if (m[k] != null && m[k] !== '') return m[k]\n    return ''\n  }\n\n  // 各源的取流：把 songmid(+歌名/歌手) 交给 Worker，ID 构造与 b64url 都在 Worker 端完成\n  const apis = {\n    wy: (m, q) => httpJson(`${BASE}/lx/url?source=wy&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'songid', 'id']))}`),\n    kg: (m, q) => httpJson(`${BASE}/lx/url?source=kg&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'hash', 'id']))}&name=${enc(pick(m, ['name', 'songname', 'songName']))}&singer=${enc(pick(m, ['singer', 'author', 'artist']))}`),\n    kw: (m, q) => httpJson(`${BASE}/lx/url?source=kw&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'songid', 'rid', 'id']))}`),\n    tx: (m, q) => httpJson(`${BASE}/lx/url?source=tx&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'mid', 'id']))}`),\n    mg: (m, q) => httpJson(`${BASE}/lx/url?source=mg&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'copyrightId', 'contentId', 'id']))}&name=${enc(pick(m, ['name', 'songname', 'songName']))}`),\n  }\n\n  const qualitys = {\n    wy: ['128k', '320k', 'flac'],\n    kg: ['128k', '320k', 'flac'],\n    kw: ['128k', '320k', 'flac'],\n    tx: ['128k', '320k', 'flac'],\n    mg: ['128k', '320k', 'flac'],\n  }\n\n  on(EVENT_NAMES.request, ({ source, action, info }) => {\n    if (action !== 'musicUrl') return Promise.reject(new Error('不支持的操作: ' + action))\n    if (!apis[source]) return Promise.reject(new Error('不支持的源: ' + source))\n    const m = (info && info.musicInfo) || {}\n    const q = qmap(info && info.type)\n    try {\n      return apis[source](m, q).catch((err) => Promise.reject(err))\n    } catch (err) {\n      return Promise.reject(err)\n    }\n  })\n\n  const sources = {}\n  for (const k of Object.keys(qualitys)) {\n    sources[k] = { name: k, type: 'music', actions: ['musicUrl'], qualitys: qualitys[k] }\n  }\n\n  send(EVENT_NAMES.inited, { openDevTools: false, sources })\n})()\n";
+
+/** 洛雪 musicInfo -> 本音源各频道的取流 raw ID */
+function lxBuildRaw(source, songmid, name, singer) {
+  const sid = String(songmid == null ? '' : songmid);
+  switch (source) {
+    case 'wy':
+    case 'kw':
+    case 'tx':
+      return sid; // 纯数字 songid / rid / songmid
+    case 'kg':
+      // kg_<hash>_<b64(歌名|歌手)>，hash 必需，后段用于跨平台回退
+      return `${sid}_${b64url(`${clean(name)}|${clean(singer)}`)}`;
+    case 'mg':
+      // mg_<copyrightId>_<b64(歌名)>，oiapi 靠歌名搜索，歌名必需
+      return `${sid}_${b64url(clean(name))}`;
+    default:
+      return sid;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Manifest                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -1501,6 +1529,47 @@ export default {
 
     /* ---- manifest（永不鉴权，供客户端探测 auth 方式） ---- */
     if (path === '/v1/manifest') return json(buildManifest(env));
+
+    /* ---- 洛雪音乐自定义源：脚本下载 + 取流适配（公开，与 manifest 同级） ---- */
+    if (path === '/lx/source.js') {
+      const script = LX_SOURCE_TPL.replaceAll('__BASE_URL__', url.origin);
+      return new Response(script, {
+        headers: {
+          'content-type': 'application/javascript; charset=utf-8',
+          'cache-control': 'no-cache',
+          ...CORS,
+        },
+      });
+    }
+    if (path === '/lx/url') {
+      const source = url.searchParams.get('source') || '';
+      let q = url.searchParams.get('type') || '320k';
+      // 洛雪 flac24bit 档在本音源没有独立资源，映射为 flac（脚本端已映射，这里兜底）
+      if (q === 'flac24bit') q = 'flac';
+      const songmid = url.searchParams.get('songmid') || '';
+      const name = url.searchParams.get('name') || '';
+      const singer = url.searchParams.get('singer') || '';
+      const p = PLATFORMS[source];
+      if (!p || !['wy', 'kg', 'kw', 'tx', 'mg'].includes(source))
+        return fail('not_found', `洛雪不支持的源: ${source}`, 404);
+      if (!songmid) return fail('invalid_param', '缺少 songmid', 400);
+      const raw = lxBuildRaw(source, songmid, name, singer);
+      const chain = (QFALLBACK[q] || [q]).filter((x) => p.qualities.includes(x));
+      const errors = [];
+      for (const qq of chain) {
+        try {
+          const res = await p.stream(raw, qq);
+          const streamUrl = typeof res === 'string' ? res : res?.url;
+          if (streamUrl) {
+            const actual = typeof res === 'string' ? qq : res.quality || qq;
+            return json({ url: streamUrl, quality: actual });
+          }
+        } catch (e) {
+          errors.push(`${qq}: ${e.message}`);
+        }
+      }
+      return fail('not_found', `洛雪取流失败 [${errors.join(' | ')}]`, 404);
+    }
 
     /* ---- 以下全部需要鉴权（若配置了 API_KEY） ---- */
     if (env && env.API_KEY) {
