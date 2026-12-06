@@ -71,6 +71,11 @@ function parseMiguId(raw) {
 const MG_CACHE = new Map();
 const MG_CACHE_TTL = 5 * 60 * 1000;
 
+// 酷我车机版全曲接口（mobie.kuwo.cn 的车机 source）：同一 rid 有时给 flac 全曲、有时给试听片段，
+// 波动较大，缓存确认过的全曲结果 10 分钟，避免反复探测、稳定音质。
+const KW_CAR_CACHE = new Map();
+const KW_CAR_CACHE_TTL = 10 * 60 * 1000;
+
 /** 酷狗 ID 里编码歌名+歌手：解析接口在 Cloudflare 出口常被限流，需要自解释以便跨平台回退 */
 const kgId = (hash, title, artist) => `kg_${hash}_${b64url(`${clean(title)}|${clean(artist)}`)}`;
 
@@ -687,14 +692,45 @@ const PLATFORMS = {
       };
     },
 
+    /**
+     * 酷我取流：优先车机版接口拿 flac 全曲，确认是全曲才用；否则回退到中转接口。
+     * 车机接口同一 rid 结果会波动（有时全曲 flac、有时 ~12s 试听片段），
+     * 用 Range 探测文件实际大小并按码率判定，避免把试听当全曲返回。
+     */
     async stream(id, quality) {
-      // 上游 nmobi.kuwo.cn 对中国大陆以外的 IP 直接返回 407（地区限制），
-      // 改用 yy.zddyr.top 的中转接口，并在服务端把 302 解析成最终 CDN 直链。
+      // ---- 首选：酷我车机版 convert_url_with_sign，拿 2000k flac 全曲 ----
+      const cached = KW_CAR_CACHE.get(id);
+      let carUrl = cached && Date.now() - cached.t < KW_CAR_CACHE_TTL ? cached.url : null;
+      if (!carUrl) {
+        try {
+          const user = Math.floor(1000000 + Math.random() * 9000000);
+          const u =
+            `https://mobi.kuwo.cn/mobi.s?f=web&user=${user}` +
+            `&source=kwplayerhd_ar_4.3.0.8_tianbao_T1A_qirui.apk` +
+            `&type=convert_url_with_sign&br=2000kflac&rid=${encodeURIComponent(id)}`;
+          const d = await jget(u, { headers: { 'User-Agent': 'Dart/2.19 (dart:io)' } }, 10000);
+          const raw = d?.data?.url;
+          const dur = Number(d?.data?.duration || 0);
+          if (raw && dur > 0) {
+            const url = httpsUrl(raw);
+            const size = await probeSize(url);
+            // 全曲 flac 推算码率约 1500-1800kbps；试听片段码率明显偏低（<800）。
+            // 文件需 >= 时长×每秒最小字节数，且码率达标，才认定为全曲。
+            const kbps = size ? (size * 8) / dur / 1000 : 0;
+            if (size && size >= dur * 100000 && kbps >= 800) {
+              KW_CAR_CACHE.set(id, { url, t: Date.now() });
+              return { url, quality: 'flac' };
+            }
+          }
+        } catch {}
+      } else {
+        return { url: carUrl, quality: 'flac' };
+      }
+
+      // ---- 回退：现有中转接口（经服务端解析 302 拿最终 CDN 直链） ----
       const q = { '128k': '128k', '320k': '320k', flac: 'flac' }[quality] || '320k';
-      const d = await jget(
-        `https://yy.zddyr.top/lx/api/?source=kw&rid=${id}&quality=${q}`
-      );
-      if (d?.url) return await followFinal(d.url);
+      const d = await jget(`https://yy.zddyr.top/lx/api/?source=kw&rid=${id}&quality=${q}`);
+      if (d?.url) return httpsUrl(await followFinal(d.url));
       throw new Error('酷我解析失败');
     },
   },
