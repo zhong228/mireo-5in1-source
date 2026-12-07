@@ -268,10 +268,14 @@ function kwTrack(s) {
   const rid = String(s.id || s.MUSICRID || s.DC_TARGETID || '').replace(/^MUSIC_/, '');
   const pic = s.albumpic || null;
   const short = s.web_albumpic_short;
+  const kwTitle = clean(s.name || s.SONGNAME);
+  const kwArtist = clean(s.artist || s.ARTIST);
   return {
-    id: `kw_${rid}`,
-    title: clean(s.name || s.SONGNAME),
-    artist: clean(s.artist || s.ARTIST),
+    // 后缀编码歌名|歌手：酷我官方取流在 Cloudflare 出口被拒（407/限流），
+    // 失败时用歌名跨平台回退到网易云官方接口（ID 自解释，不依赖上游元数据）。
+    id: `kw_${rid}_${b64url(`${kwTitle}|${kwArtist}`)}`,
+    title: kwTitle,
+    artist: kwArtist,
     album: clean(s.album || s.ALBUM),
     // 榜单接口的 duration 是垃圾值（1/5 秒），真实时长在 song_duration
     duration: Number(s.song_duration || s.duration || s.DURATION || 0) || null,
@@ -473,18 +477,40 @@ const PLATFORMS = {
     },
 
     async stream(id, quality) {
-      const q = quality === 'flac' ? 'flac' : quality;
+      // 2026-12：旧第三方中转 yy.zddyr.top（DNS 失效）与 c.wwwweb.top（接口下线）均已停服。
+      // 首选网易云官方 player/url 接口：从任意出口可直连，免费曲返回 320k CDN 直链。
+      // 付费/版权曲 url 为 null，交由上层 QFALLBACK 降码率重试或跨平台回退。
+      const brMap = { '128k': 128000, '320k': 320000, flac: 320000 };
+      const br = brMap[quality] || 320000;
       try {
-        const d = await jget(`https://yy.zddyr.top/lx/api/?source=wy&songmid=${id}&quality=${q}`);
-        if (d?.url) return d.url;
+        const d = await jget(
+          'https://music.163.com/api/song/enhance/player/url',
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Referer: 'https://music.163.com',
+              Cookie: 'appver=2.0.2',
+            },
+            body: `ids=${encodeURIComponent(`[${id}]`)}&br=${br}`,
+          },
+          12000
+        );
+        const item = d?.data?.[0];
+        if (item?.url) {
+          // iOS ATS 会拦 http，统一升级为 https（music.126.net 支持，实测 206）
+          const url = httpsUrl(item.url);
+          const realBr = Number(item.br || 0);
+          const realQ = realBr >= 320000 ? '320k' : '128k';
+          return { url, quality: realQ };
+        }
       } catch {}
-      const d = await jget('https://c.wwwweb.top/music/url', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source: 'wy', musicId: String(id), quality: q }),
-      });
-      if (d?.url) return d.url;
-      throw new Error('网易云解析失败');
+      // 兜底：保留旧中转（若个别地区恢复），失败则由上层处理
+      try {
+        const d = await jget(`https://yy.zddyr.top/lx/api/?source=wy&songmid=${id}&quality=${quality}`);
+        if (d?.url) return httpsUrl(d.url);
+      } catch {}
+      throw new Error('网易云解析失败（官方接口无直链，多为付费/版权曲）');
     },
     async lyrics(id) {
       const d = await jget(
@@ -590,11 +616,12 @@ const PLATFORMS = {
         } catch {}
       }
 
-      // 1) 官方移动端接口：免费曲给 128k mp3 直链。Cloudflare 出口 IP 常被限流（errcode 1002），
-      //    但在家庭宽带 / 未受限网络上可用，所以保留为首选。
+      // 1) 官方移动端接口：免费曲给 128k mp3 直链。
+      //    2026-12：Cloudflare Workers 的 fetch 无法发 http（自动升 https 导致失败），
+      //    改用 https 版 m.kugou.com（实测正常返回 sharefs 直链）。
       try {
         const d = await jget(
-          `http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${hash}`,
+          `https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=${hash}`,
           { headers: { 'User-Agent': UA_MOBILE } },
           10000
         );
@@ -715,8 +742,20 @@ const PLATFORMS = {
      * 用 Range 探测文件实际大小并按码率判定，避免把试听当全曲返回。
      */
     async stream(id, quality) {
+      // ID 形如 kw_<rid>_<b64(歌名|歌手)>，后段用于官方通道失败时跨平台回退
+      const parts = String(id).split('_');
+      const rid = parts[0];
+      let info = null;
+      const enc = parts.slice(1).join('_');
+      if (enc) {
+        try {
+          const [t, a] = unb64url(enc).split('|');
+          info = { title: t, artist: a };
+        } catch {}
+      }
+
       // ---- 首选：酷我车机版 convert_url_with_sign，拿 2000k flac 全曲 ----
-      const cached = KW_CAR_CACHE.get(id);
+      const cached = KW_CAR_CACHE.get(rid);
       let carUrl = cached && Date.now() - cached.t < KW_CAR_CACHE_TTL ? cached.url : null;
       if (!carUrl) {
         try {
@@ -724,18 +763,18 @@ const PLATFORMS = {
           const u =
             `https://mobi.kuwo.cn/mobi.s?f=web&user=${user}` +
             `&source=kwplayerhd_ar_4.3.0.8_tianbao_T1A_qirui.apk` +
-            `&type=convert_url_with_sign&br=2000kflac&rid=${encodeURIComponent(id)}`;
+            `&type=convert_url_with_sign&br=2000kflac&rid=${encodeURIComponent(rid)}`;
           const d = await jget(u, { headers: { 'User-Agent': 'Dart/2.19 (dart:io)' } }, 10000);
           const raw = d?.data?.url;
           const dur = Number(d?.data?.duration || 0);
-          if (raw && dur > 0) {
+          if (raw && raw !== 'None' && dur > 0) {
             const url = httpsUrl(raw);
             const size = await probeSize(url);
             // 全曲 flac 推算码率约 1500-1800kbps；试听片段码率明显偏低（<800）。
             // 文件需 >= 时长×每秒最小字节数，且码率达标，才认定为全曲。
             const kbps = size ? (size * 8) / dur / 1000 : 0;
             if (size && size >= dur * 100000 && kbps >= 800) {
-              KW_CAR_CACHE.set(id, { url, t: Date.now() });
+              KW_CAR_CACHE.set(rid, { url, t: Date.now() });
               return { url, quality: 'flac' };
             }
           }
@@ -744,11 +783,20 @@ const PLATFORMS = {
         return { url: carUrl, quality: 'flac' };
       }
 
-      // ---- 回退：现有中转接口（经服务端解析 302 拿最终 CDN 直链） ----
+      // ---- 回退1：旧中转（多数已停服，留作兜底） ----
       const q = { '128k': '128k', '320k': '320k', flac: 'flac' }[quality] || '320k';
-      const d = await jget(`https://yy.zddyr.top/lx/api/?source=kw&rid=${id}&quality=${q}`);
-      if (d?.url) return httpsUrl(await followFinal(d.url));
-      throw new Error('酷我解析失败');
+      try {
+        const d = await jget(`https://yy.zddyr.top/lx/api/?source=kw&rid=${rid}&quality=${q}`);
+        if (d?.url) return httpsUrl(await followFinal(d.url));
+      } catch {}
+
+      // ---- 回退2：酷我官方通道在 Cloudflare 出口被拒（407/限流），
+      //     用歌名跨平台回退到网易云官方接口 ----
+      if (info) {
+        const res = await crossResolveByInfo(info.title, info.artist, quality);
+        if (res) return res;
+      }
+      throw new Error('酷我解析失败（官方通道在云端受限且跨平台回退无匹配）');
     },
   },
 
@@ -1394,19 +1442,26 @@ async function probeSize(url) {
 }
 
 /** QQ → 网易云 同名曲回退 */
-/** 用「歌名 + 歌手」到网易云找同曲并解析，返回 { url, quality } 如实回报实际音质 */
+/** 用「歌名 + 歌手」到网易云找同曲并解析，返回 { url, quality } 如实回报实际音质。
+ *  2026-12：网易云官方接口对版权曲返回 null（code -110 / 404），搜索第一首常是版权曲，
+ *  因此遍历前若干候选，找到第一个真正能拿直链的同曲，避免首曲版权就整体失败。 */
 async function crossResolveByInfo(title, artist, quality) {
   if (!title) return null;
   try {
     const wy = await PLATFORMS.wy.search(`${title} ${artist || ''}`.trim(), 1);
-    const pick = wy.tracks[0];
-    if (!pick) return null;
-    const wyId = pick.id.slice(3);
-    for (const q of QFALLBACK[quality] || ['320k']) {
-      if (!['128k', '320k', 'flac'].includes(q)) continue;
+    const candidates = (wy.tracks || []).slice(0, 12);
+    // 网易云官方接口：免费曲给 320k 直链，版权曲任何码率都返回 null。
+    // 因此每个候选只试一次（320k 档），避免 12 首 × 3 码率 = 36 次请求导致超时。
+    for (const pick of candidates) {
+      const wyId = String(pick.id || '').replace(/^wy_/, '');
+      if (!wyId) continue;
       try {
-        const url = await PLATFORMS.wy.stream(wyId, q);
-        if (url) return { url, quality: q };
+        const res = await PLATFORMS.wy.stream(wyId, '320k');
+        const url = typeof res === 'string' ? res : res?.url;
+        if (url) {
+          const realQ = typeof res === 'string' ? '320k' : res.quality || '320k';
+          return { url, quality: realQ };
+        }
       } catch {}
     }
   } catch {}
@@ -1445,9 +1500,11 @@ function lxBuildRaw(source, songmid, name, singer) {
   const sid = String(songmid == null ? '' : songmid);
   switch (source) {
     case 'wy':
-    case 'kw':
     case 'tx':
-      return sid; // 纯数字 songid / rid / songmid
+      return sid; // 纯数字 songid / songmid
+    case 'kw':
+      // kw_<rid>_<b64(歌名|歌手)>：酷我官方通道在 CF 出口被拒，靠歌名跨平台回退
+      return `${sid}_${b64url(`${clean(name)}|${clean(singer)}`)}`;
     case 'kg':
       // kg_<hash>_<b64(歌名|歌手)>，hash 必需，后段用于跨平台回退
       return `${sid}_${b64url(`${clean(name)}|${clean(singer)}`)}`;
