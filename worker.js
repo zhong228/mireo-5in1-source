@@ -503,6 +503,14 @@ const PLATFORMS = {
         );
         const item = d?.data?.[0];
         if (!item?.url) throw new Error('官方无直链');
+        // 关键：官方接口对会员/版权曲有时返回「试听片段」（约 30~40 秒），
+        // 特征是 freeTrialInfo 非空、或 size 明显偏小（正常 320k 约 4MB/分钟）。
+        // 试听片段若参与竞速会先胜出，导致整首歌只播几十秒。这里主动判为无效，
+        // 让并发的 Meting 完整版胜出（优化前 Meting 优先，故旧版正常）。
+        const ft = item.freeTrialInfo;
+        const size = Number(item.size || 0);
+        if (ft && (ft.start != null || ft.end != null)) throw new Error('官方返回试听片段');
+        if (size > 0 && size < 900_000) throw new Error('官方直链疑似试听片段(过小)');
         const url = httpsUrl(item.url);
         const realBr = Number(item.br || 0);
         return { url, quality: realBr >= 320000 ? '320k' : '128k', _via: 'official' };
