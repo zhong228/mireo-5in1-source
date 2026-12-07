@@ -510,9 +510,10 @@ const PLATFORMS = {
         const url = httpsUrl(item.url);
         const realBr = Number(item.br || 0);
         const base = { url, quality: realBr >= 320000 ? '320k' : '128k', _via: 'official' };
+        // 用官方返回的元数据直接判试听，零网络探测（CF 出口探测 CDN 要数秒，会拖垮首包）。
         if (ft && (ft.start != null || ft.end != null)) base._trial = true;
         else if (size > 0 && size < 900_000) base._trial = true;
-        return await markTrial(base, base.quality);
+        return base;
       })();
 
       const viaMeting = (async () => {
@@ -521,7 +522,9 @@ const PLATFORMS = {
         const res = await metingUrl(id, metingBr);
         if (!res) throw new Error('meting 无直链');
         const q = quality === 'flac' && metingBr ? 'flac' : '320k';
-        return { url: res.url, quality: q, _via: res._via, _trial: !res.full };
+        // 按来源判试听，零网络探测：祈杰/liveling 实测给会员完整版，injahow 给试听片段。
+        const trial = res._via === 'meting:injahow' || /freetyst/i.test(res.url);
+        return { url: res.url, quality: q, _via: res._via, _trial: trial };
       })();
 
       // 谁先拿到有效直链就用谁（路由层 STREAM_CACHE 会对最终结果再缓存一层）
@@ -1416,38 +1419,31 @@ const METING_INSTANCES = [
 async function metingUrl(id, br) {
   const uid = encodeURIComponent(id);
   const brParam = br ? `&br=${br}` : '';
+  // 关键性能修复：不再在每个实例内部 probeSize（Range 探测叠加会到 6~15 秒，
+  // 导致歌一刀/洛雪播放一直缓冲甚至超时）。改为拿到 302 Location 立即返回，
+  // 是否试听交给路由层 markTrial 对最终结果统一探测一次。
+  // 实例按优先级并发，先到先用；祈杰/liveling 能解会员完整版，injahow 兜底。
   const tasks = METING_INSTANCES.map(async (inst) => {
     try {
       const u = `${inst.base}?server=netease&type=url&id=${uid}${brParam}`;
-      const r = await req(u, { redirect: 'manual' }, 10000);
+      const r = await req(u, { redirect: 'manual' }, 6000);
       const loc = r.headers.get('location');
       if (!loc || !/^https?:\/\//i.test(loc)) return null;
-      const url = httpsUrl(loc);
-      const size = await probeSize(url);
-      const full = size != null && size > 900_000; // 完整版判定；探测失败(size=null)时才短暂等待
-      return { url, full, _via: `meting:${inst.name}` };
+      return { url: httpsUrl(loc), _via: `meting:${inst.name}` };
     } catch {
       return null;
     }
   });
-
-  // 完整版优先：第一个 full 结果立即返回；否则等全部结束取任一试听兜底。
-  return new Promise((resolve) => {
-    let settled = false;
-    let remaining = tasks.length;
-    let firstTrial = null;
+  // 谁先拿到直链用谁（Promise.race 语义），第一个有效结果立即返回。
+  return new Promise((resolve, reject) => {
+    let settled = false, remaining = tasks.length, firstErr = null;
     const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
-    const done = () => {
-      if (--remaining === 0 && !settled) finish(firstTrial);
-    };
+    const done = () => { if (--remaining === 0 && !settled) reject(firstErr || new Error('meting 全部失败')); };
     for (const t of tasks) {
-      Promise.resolve(t).then((v) => {
-        if (settled) return;
-        if (!v) return done();
-        if (v.full) return finish(v);
-        if (!firstTrial) firstTrial = v;
-        done();
-      }, done);
+      Promise.resolve(t).then(
+        (v) => { if (settled) return; if (v) finish(v); else done(); },
+        (e) => { if (!firstErr) firstErr = e; done(); }
+      );
     }
   });
 }
@@ -1520,22 +1516,16 @@ async function probeSize(url) {
   }
 }
 
-/** 试听片段检测：按文件字节数反推可播放时长，短于 TRIAL_MAX_SEC 判为试听片段。
- *  正常 320k≈40000B/s、128k≈16000B/s、flac≈180000B/s。用宽松的 16000B/s 估时长，
- *  可覆盖各码率；试听片段普遍 30~40 秒（480~720KB），完整曲即使较短也 >1MB。
- *  探测失败(size=null)时按「非试听」处理，避免误杀（宁可给可能完整的链接也不误拦）。
- *  返回 { result, trial }：trial=true 仅作兜底，不应覆盖完整版。 */
-const TRIAL_MAX_SEC = 50;
-async function markTrial(result, quality) {
+/** 试听片段检测（零网络探测）：仅按 URL 特征 / 已有标记判断，避免 CF 出口探测 CDN
+ *  造成的数秒延迟（歌一刀/洛雪播放一直缓冲的根因）。各平台在 stream 内已用接口返回的
+ *  元数据（官方 size/freeTrialInfo、meting 来源、咪咕 freetyst 域名）判过试听，这里兜底。 */
+function markTrial(result, quality) {
   if (!result) return result;
   const url = typeof result === 'string' ? result : result?.url;
   if (!url) return result;
   const obj = typeof result === 'string' ? { url, quality: quality || '320k' } : { ...result };
-  const size = await probeSize(url);
-  if (size != null && size > 0) {
-    const estSec = size / 16000; // 以最低码率估算，给出的时长是「上限」，偏保守
-    if (estSec < TRIAL_MAX_SEC) obj._trial = true;
-  }
+  // 咪咕试听片段走 freetyst 域名；网易云试听走 c.music.126.net（完整版是 m801/m701）
+  if (/freetyst/i.test(url) || /c\.music\.126\.net/i.test(url)) obj._trial = true;
   return obj;
 }
 
@@ -1588,7 +1578,7 @@ async function crossResolve(songmid, quality) {
 /** 洛雪脚本模板：本 Worker 同时充当洛雪自定义源服务器。
  *  脚本为薄适配层，把 {source,音质,songmid,歌名} 发给 /lx/url；
  *  ID 构造、b64url、音质回退全部在本 Worker 完成（脚本环境无 btoa）。 */
-const LX_SOURCE_TPL = "/**\n * @name 消遣音源\n * @description 网易云/酷狗/酷我/QQ/咪咕 五平台聚合，复用自建音源取流\n * @version 1.1.0\n * @author zhong228\n * @homepage https://github.com/zhong228/mireo-5in1-source\n */\n;(function () {\n  const { EVENT_NAMES, request, on, send } = globalThis.lx\n  // __BASE_URL__ 由服务端在返回脚本时替换为实际 Worker 地址\n  const BASE = '__BASE_URL__'\n\n  // 兼容各端 resp.body 类型：object / string / ArrayBuffer / Uint8Array\n  // 用鸭子类型判断，不依赖 ArrayBuffer/Uint8Array 全局构造器（部分移动端引擎缺失会致脚本崩溃）\n  const parseBody = (b) => {\n    if (b == null) return null\n    if (typeof b === 'string') {\n      try { return JSON.parse(b) } catch (e) { return null }\n    }\n    if (typeof b !== 'object') return null\n    // 有 url 字段 => 已经是解析好的对象，直接用\n    if (b.url != null || b.error != null) return b\n    // 类数组/字节视图：有 length 且下标为数字\n    try {\n      const len = b.length\n      if (typeof len === 'number' && (len === 0 || typeof b[0] === 'number')) {\n        let s = ''\n        for (let i = 0; i < len; i++) s += String.fromCharCode(b[i])\n        b = s\n      } else if (b.byteLength != null) {\n        return null\n      }\n    } catch (e) { return null }\n    if (typeof b === 'string') {\n      try { return JSON.parse(b) } catch (e) { return null }\n    }\n    return b\n  }\n\n  const httpJson = (url) => new Promise((resolve, reject) => {\n    request(url, { method: 'GET', timeout: 30000 }, (err, resp, bodyArg) => {\n      if (err) return reject(err)\n      const raw = resp && resp.body != null ? resp.body : bodyArg\n      const body = parseBody(raw)\n      if (!body || !body.url) {\n        return reject(new Error(body && body.error ? (body.error.message || '解析失败') : '无播放地址'))\n      }\n      resolve(body.url)\n    })\n  })\n\n  // 洛雪音质 -> 我们 Worker 的音质档\n  const qmap = (t) => (t === 'flac24bit' ? 'flac' : (t || '320k'))\n  const enc = (s) => encodeURIComponent(String(s == null ? '' : s))\n\n  // 深度取值：先查顶层，再查 meta / meta.qq 等子对象。\n  // 歌一刀(KMusic)把 QQ/酷我/咪咕的 ID 藏在 meta 里，且酷我/咪咕常只给歌名。\n  const pickDeep = (m, keys) => {\n    const containers = [m, m && m.meta, m && m.meta && m.meta.qq, m && m.meta && m.meta.kw, m && m.meta && m.meta.mg]\n    for (const c of containers) {\n      if (!c || typeof c !== 'object') continue\n      for (const k of keys) if (c[k] != null && c[k] !== '') return c[k]\n    }\n    return ''\n  }\n  const NM = (m) => enc(pickDeep(m, ['name', 'songname', 'songName', 'title', 'song']))\n  const SG = (m) => enc(pickDeep(m, ['singer', 'author', 'artist', 'artists', 'artistName']))\n\n  // 各源的取流：把 songmid(+歌名/歌手) 交给 Worker。\n  // ID 构造、b64url、以及无 ID 时的歌名回退都在 Worker 端完成。\n  const call = (source, m, q, keys) =>\n    httpJson(`${BASE}/lx/url?source=${source}&type=${enc(q)}&songmid=${enc(pickDeep(m, keys))}&name=${NM(m)}&singer=${SG(m)}`)\n  const apis = {\n    wy: (m, q) => call('wy', m, q, ['songmid', 'songid', 'id']),\n    kg: (m, q) => call('kg', m, q, ['hash', 'songmid', 'id']),\n    kw: (m, q) => call('kw', m, q, ['rid', 'songmid', 'songid', 'id']),\n    tx: (m, q) => call('tx', m, q, ['mid', 'songmid', 'songid', 'id']),\n    mg: (m, q) => call('mg', m, q, ['copyrightId', 'contentId', 'songmid', 'mid', 'id']),\n  }\n\n  const qualitys = {\n    wy: ['128k', '320k', 'flac', 'flac24bit'],\n    kg: ['128k', '320k', 'flac', 'flac24bit'],\n    kw: ['128k', '320k', 'flac', 'flac24bit'],\n    tx: ['128k', '320k', 'flac', 'flac24bit'],\n    mg: ['128k', '320k', 'flac', 'flac24bit'],\n  }\n\n  on(EVENT_NAMES.request, ({ source, action, info }) => {\n    if (action !== 'musicUrl') return Promise.reject(new Error('不支持的操作: ' + action))\n    if (!apis[source]) return Promise.reject(new Error('不支持的源: ' + source))\n    const m = (info && info.musicInfo) || {}\n    const q = qmap(info && info.type)\n    try {\n      return apis[source](m, q)\n    } catch (err) {\n      return Promise.reject(err)\n    }\n  })\n\n  const sources = {}\n  for (const k of Object.keys(qualitys)) {\n    sources[k] = { name: k, type: 'music', actions: ['musicUrl'], qualitys: qualitys[k] }\n  }\n\n  // status:true 对齐歌一刀(KMusic)内置音源规范，确保客户端判定脚本注册成功\n  send(EVENT_NAMES.inited, { status: true, openDevTools: false, sources })\n})()\n";
+const LX_SOURCE_TPL = "/**\n * @name 消遣音源\n * @description 网易云/酷狗/酷我/QQ/咪咕 五平台聚合，复用自建音源取流\n * @version 1.1.0\n * @author zhong228\n * @homepage https://github.com/zhong228/mireo-5in1-source\n */\n;(function () {\n  const { EVENT_NAMES, request, on, send } = globalThis.lx\n  // __BASE_URL__ 由服务端在返回脚本时替换为实际 Worker 地址\n  const BASE = '__BASE_URL__'\n\n  // 兼容各端 resp.body 类型：object / string / ArrayBuffer / Uint8Array\n  // 用鸭子类型判断，不依赖 ArrayBuffer/Uint8Array 全局构造器（部分移动端引擎缺失会致脚本崩溃）\n  const parseBody = (b) => {\n    if (b == null) return null\n    if (typeof b === 'string') {\n      try { return JSON.parse(b) } catch (e) { return null }\n    }\n    if (typeof b !== 'object') return null\n    // 有 url 字段 => 已经是解析好的对象，直接用\n    if (b.url != null || b.error != null) return b\n    // 类数组/字节视图：有 length 且下标为数字\n    try {\n      const len = b.length\n      if (typeof len === 'number' && (len === 0 || typeof b[0] === 'number')) {\n        let s = ''\n        for (let i = 0; i < len; i++) s += String.fromCharCode(b[i])\n        b = s\n      } else if (b.byteLength != null) {\n        return null\n      }\n    } catch (e) { return null }\n    if (typeof b === 'string') {\n      try { return JSON.parse(b) } catch (e) { return null }\n    }\n    return b\n  }\n\n  const httpJson = (url) => new Promise((resolve, reject) => {\n    request(url, { method: 'GET', timeout: 30000 }, (err, resp, bodyArg) => {\n      if (err) return reject(err)\n      const raw = resp && resp.body != null ? resp.body : bodyArg\n      const body = parseBody(raw)\n      if (!body || !body.url) {\n        return reject(new Error(body && body.error ? (body.error.message || '解析失败') : '无播放地址'))\n      }\n      resolve(body.url)\n    })\n  })\n\n  // 洛雪音质 -> 我们 Worker 的音质档\n  const qmap = (t) => { if (!t) return '320k'; if (['flac','flac24bit','hires','atmos','master','sky','jyeffect','jymaster'].indexOf(t) >= 0) return 'flac'; return '320k' }\n  const enc = (s) => encodeURIComponent(String(s == null ? '' : s))\n\n  // 深度取值：先查顶层，再查 meta / meta.qq 等子对象。\n  // 歌一刀(KMusic)把 QQ/酷我/咪咕的 ID 藏在 meta 里，且酷我/咪咕常只给歌名。\n  const pickDeep = (m, keys) => {\n    const containers = [m, m && m.meta, m && m.meta && m.meta.qq, m && m.meta && m.meta.kw, m && m.meta && m.meta.mg]\n    for (const c of containers) {\n      if (!c || typeof c !== 'object') continue\n      for (const k of keys) if (c[k] != null && c[k] !== '') return c[k]\n    }\n    return ''\n  }\n  const NM = (m) => enc(pickDeep(m, ['name', 'songname', 'songName', 'title', 'song']))\n  const SG = (m) => enc(pickDeep(m, ['singer', 'author', 'artist', 'artists', 'artistName']))\n\n  // 各源的取流：把 songmid(+歌名/歌手) 交给 Worker。\n  // ID 构造、b64url、以及无 ID 时的歌名回退都在 Worker 端完成。\n  const call = (source, m, q, keys) =>\n    httpJson(`${BASE}/lx/url?source=${source}&type=${enc(q)}&songmid=${enc(pickDeep(m, keys))}&name=${NM(m)}&singer=${SG(m)}`)\n  const apis = {\n    wy: (m, q) => call('wy', m, q, ['songmid', 'songid', 'id']),\n    kg: (m, q) => call('kg', m, q, ['hash', 'songmid', 'id']),\n    kw: (m, q) => call('kw', m, q, ['rid', 'songmid', 'songid', 'id']),\n    tx: (m, q) => call('tx', m, q, ['mid', 'songmid', 'songid', 'id']),\n    mg: (m, q) => call('mg', m, q, ['copyrightId', 'contentId', 'songmid', 'mid', 'id']),\n  }\n\n  const FULL_Q = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master', 'sky', 'jyeffect', 'jymaster']\n  const qualitys = {\n    wy: FULL_Q, kg: FULL_Q, kw: FULL_Q, tx: FULL_Q, mg: FULL_Q\n  }\n\n  on(EVENT_NAMES.request, ({ source, action, info }) => {\n    if (action !== 'musicUrl') return Promise.reject(new Error('不支持的操作: ' + action))\n    if (!apis[source]) return Promise.reject(new Error('不支持的源: ' + source))\n    const m = (info && info.musicInfo) || {}\n    const q = qmap(info && info.type)\n    try {\n      return apis[source](m, q)\n    } catch (err) {\n      return Promise.reject(err)\n    }\n  })\n\n  const sources = {}\n  for (const k of Object.keys(qualitys)) {\n    sources[k] = { name: k, type: 'music', actions: ['musicUrl'], qualitys: qualitys[k] }\n  }\n\n  // status:true 对齐歌一刀(KMusic)内置音源规范，确保客户端判定脚本注册成功\n  send(EVENT_NAMES.inited, { status: true, openDevTools: false, sources })\n})()\n";
 
 /** 洛雪 musicInfo -> 本音源各频道的取流 raw ID */
 function lxBuildRaw(source, songmid, name, singer) {

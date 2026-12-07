@@ -49,8 +49,14 @@
     })
   })
 
-  // 洛雪音质 -> 我们 Worker 的音质档
-  const qmap = (t) => (t === 'flac24bit' ? 'flac' : (t || '320k'))
+  // 洛雪/歌一刀音质 -> 我们 Worker 的音质档。
+  // 客户端可能请求 hires/atmos/master/flac24bit 等高阶档，后端统一按最高可用档处理，
+  // 避免因为「该源不支持此音质」而被客户端跳过（ikun 能播的原因之一就是声明了全部档位）。
+  const qmap = (t) => {
+    if (!t) return '320k'
+    if (t === 'flac' || t === 'flac24bit' || t === 'hires' || t === 'atmos' || t === 'master' || t === 'hires' || t === 'sky' || t === 'jyeffect' || t === 'jymaster') return 'flac'
+    return '320k'
+  }
   const enc = (s) => encodeURIComponent(String(s == null ? '' : s))
 
   // 深度取值：先查顶层，再查 meta / meta.qq 等子对象。
@@ -78,12 +84,14 @@
     mg: (m, q) => call('mg', m, q, ['copyrightId', 'contentId', 'songmid', 'mid', 'id']),
   }
 
+  // 音质档对齐 ikun/歌一刀官方音源，声明齐全客户端才会把点播请求交给本脚本。
+  const FULL_Q = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master', 'sky', 'jyeffect', 'jymaster']
   const qualitys = {
-    wy: ['128k', '320k', 'flac', 'flac24bit'],
-    kg: ['128k', '320k', 'flac', 'flac24bit'],
-    kw: ['128k', '320k', 'flac', 'flac24bit'],
-    tx: ['128k', '320k', 'flac', 'flac24bit'],
-    mg: ['128k', '320k', 'flac', 'flac24bit'],
+    wy: FULL_Q,
+    kg: FULL_Q,
+    kw: FULL_Q,
+    tx: FULL_Q,
+    mg: FULL_Q,
   }
 
   on(EVENT_NAMES.request, ({ source, action, info }) => {
