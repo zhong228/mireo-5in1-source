@@ -516,9 +516,12 @@ const PLATFORMS = {
       })();
 
       const viaMeting = (async () => {
-        const url = await metingUrl(id);
-        if (!url) throw new Error('meting 无直链');
-        return await markTrial({ url, quality: '320k', _via: 'meting' }, '320k');
+        // 无损点播时向能解会员的实例请求 FLAC（br=2000），其余档位用默认 320k。
+        const metingBr = quality === 'flac' ? 2000 : undefined;
+        const res = await metingUrl(id, metingBr);
+        if (!res) throw new Error('meting 无直链');
+        const q = quality === 'flac' && metingBr ? 'flac' : '320k';
+        return { url: res.url, quality: q, _via: res._via, _trial: !res.full };
       })();
 
       // 谁先拿到有效直链就用谁（路由层 STREAM_CACHE 会对最终结果再缓存一层）
@@ -1396,20 +1399,57 @@ async function followFinal(url) {
   return url;
 }
 
-/** Meting 公益 API（api.injahow.cn）：返回 302 Location 指向网易云 CDN 直链。
- *  关键价值：能解析网易云官方接口拿不到的版权曲/灰色曲（实测 169185/60263 均 302 + Range 206）。
- *  免 key、无地区限制；读 Location 而非跟随，避免把音频字节流下载到 Worker。 */
-async function metingUrl(id) {
-  try {
-    const r = await req(
-      `https://api.injahow.cn/meting/?server=netease&type=url&id=${encodeURIComponent(id)}`,
-      { redirect: 'manual' },
-      12000
-    );
-    const loc = r.headers.get('location');
-    if (loc && /^https?:\/\//i.test(loc)) return httpsUrl(loc);
-  } catch {}
-  return null;
+/** Meting 公益 API 实例池：返回 302 Location 指向网易云 CDN 直链。
+ *  多实例并发 + 完整版优先：
+ *  - 祈杰(api.qijieya.cn)、liveling(meting.liveling.top) 实测能解网易云会员曲完整版
+ *    （配了会员 Cookie），injahow 只能给试听片段，作为最后兜底。
+ *  - 谁先返回「完整版」(size > 900KB) 就用谁；若都只有试听，取第一个试听兜底，
+ *    让会员曲至少能播（外层 markTrial 会标记 _trial，竞速时完整版优先）。
+ *  - 任一实例挂掉不影响其它实例，全部失败返回 null 交给官方接口降级。
+ *  - 读 Location 而非跟随，避免把音频字节流下载到 Worker。 */
+const METING_INSTANCES = [
+  { name: 'qijieya', base: 'https://api.qijieya.cn/meting/' },
+  { name: 'liveling', base: 'https://meting.liveling.top/api' },
+  { name: 'injahow', base: 'https://api.injahow.cn/meting/' },
+];
+
+async function metingUrl(id, br) {
+  const uid = encodeURIComponent(id);
+  const brParam = br ? `&br=${br}` : '';
+  const tasks = METING_INSTANCES.map(async (inst) => {
+    try {
+      const u = `${inst.base}?server=netease&type=url&id=${uid}${brParam}`;
+      const r = await req(u, { redirect: 'manual' }, 10000);
+      const loc = r.headers.get('location');
+      if (!loc || !/^https?:\/\//i.test(loc)) return null;
+      const url = httpsUrl(loc);
+      const size = await probeSize(url);
+      const full = size != null && size > 900_000; // 完整版判定；探测失败(size=null)时才短暂等待
+      return { url, full, _via: `meting:${inst.name}` };
+    } catch {
+      return null;
+    }
+  });
+
+  // 完整版优先：第一个 full 结果立即返回；否则等全部结束取任一试听兜底。
+  return new Promise((resolve) => {
+    let settled = false;
+    let remaining = tasks.length;
+    let firstTrial = null;
+    const finish = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const done = () => {
+      if (--remaining === 0 && !settled) finish(firstTrial);
+    };
+    for (const t of tasks) {
+      Promise.resolve(t).then((v) => {
+        if (settled) return;
+        if (!v) return done();
+        if (v.full) return finish(v);
+        if (!firstTrial) firstTrial = v;
+        done();
+      }, done);
+    }
+  });
 }
 
 /** 并发竞速：传入多个 Promise，返回第一个成功 resolve 出有效值的结果；全部失败才抛错。
