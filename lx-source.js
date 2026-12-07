@@ -103,5 +103,6 @@
     sources[k] = { name: k, type: 'music', actions: ['musicUrl'], qualitys: qualitys[k] }
   }
 
-  send(EVENT_NAMES.inited, { openDevTools: false, sources })
+  // status:true 对齐歌一刀(KMusic)内置音源规范，确保客户端判定脚本注册成功
+  send(EVENT_NAMES.inited, { status: true, openDevTools: false, sources })
 })()

@@ -6,7 +6,7 @@ cd "$(dirname "$0")" || exit 1
 
 echo "=== 提交本地改动 ==="
 if [ -n "$(git status --porcelain)" ]; then
-  git add worker.js make-config.py push.sh 2>/dev/null
+  git add worker.js lx-source.js make-config.py push.sh 2>/dev/null
   MSG="${1:-update: 音源功能更新}"
   git -c user.name="zhong228" -c user.email="zhong228@users.noreply.github.com" commit -m "$MSG" 2>&1 | tail -3
 else
