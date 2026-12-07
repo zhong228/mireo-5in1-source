@@ -52,22 +52,30 @@
   // 洛雪音质 -> 我们 Worker 的音质档
   const qmap = (t) => (t === 'flac24bit' ? 'flac' : (t || '320k'))
   const enc = (s) => encodeURIComponent(String(s == null ? '' : s))
-  // 宽容提取各平台 ID：洛雪各源 musicInfo 字段名不完全一致
-  const pick = (m, keys) => {
-    for (const k of keys) if (m[k] != null && m[k] !== '') return m[k]
+
+  // 深度取值：先查顶层，再查 meta / meta.qq 等子对象。
+  // 歌一刀(KMusic)把 QQ/酷我/咪咕的 ID 藏在 meta 里，且酷我/咪咕常只给歌名。
+  const pickDeep = (m, keys) => {
+    const containers = [m, m && m.meta, m && m.meta && m.meta.qq, m && m.meta && m.meta.kw, m && m.meta && m.meta.mg]
+    for (const c of containers) {
+      if (!c || typeof c !== 'object') continue
+      for (const k of keys) if (c[k] != null && c[k] !== '') return c[k]
+    }
     return ''
   }
+  const NM = (m) => enc(pickDeep(m, ['name', 'songname', 'songName', 'title', 'song']))
+  const SG = (m) => enc(pickDeep(m, ['singer', 'author', 'artist', 'artists', 'artistName']))
 
-  // 各源的取流：把 songmid(+歌名/歌手) 交给 Worker，ID 构造与 b64url 都在 Worker 端完成
-  // 注意：kw/kg/tx/mg 的跨平台回退依赖歌名/歌手，务必把 name/singer 一起传过去
-  const NM = (m) => enc(pick(m, ['name', 'songname', 'songName', 'title']))
-  const SG = (m) => enc(pick(m, ['singer', 'author', 'artist', 'artists']))
+  // 各源的取流：把 songmid(+歌名/歌手) 交给 Worker。
+  // ID 构造、b64url、以及无 ID 时的歌名回退都在 Worker 端完成。
+  const call = (source, m, q, keys) =>
+    httpJson(`${BASE}/lx/url?source=${source}&type=${enc(q)}&songmid=${enc(pickDeep(m, keys))}&name=${NM(m)}&singer=${SG(m)}`)
   const apis = {
-    wy: (m, q) => httpJson(`${BASE}/lx/url?source=wy&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'songid', 'id']))}&name=${NM(m)}&singer=${SG(m)}`),
-    kg: (m, q) => httpJson(`${BASE}/lx/url?source=kg&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'hash', 'id']))}&name=${NM(m)}&singer=${SG(m)}`),
-    kw: (m, q) => httpJson(`${BASE}/lx/url?source=kw&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'songid', 'rid', 'id']))}&name=${NM(m)}&singer=${SG(m)}`),
-    tx: (m, q) => httpJson(`${BASE}/lx/url?source=tx&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'mid', 'id']))}&name=${NM(m)}&singer=${SG(m)}`),
-    mg: (m, q) => httpJson(`${BASE}/lx/url?source=mg&type=${enc(q)}&songmid=${enc(pick(m, ['songmid', 'copyrightId', 'contentId', 'id']))}&name=${NM(m)}&singer=${SG(m)}`),
+    wy: (m, q) => call('wy', m, q, ['songmid', 'songid', 'id']),
+    kg: (m, q) => call('kg', m, q, ['hash', 'songmid', 'id']),
+    kw: (m, q) => call('kw', m, q, ['rid', 'songmid', 'songid', 'id']),
+    tx: (m, q) => call('tx', m, q, ['mid', 'songmid', 'songid', 'id']),
+    mg: (m, q) => call('mg', m, q, ['copyrightId', 'contentId', 'songmid', 'mid', 'id']),
   }
 
   const qualitys = {
