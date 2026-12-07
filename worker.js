@@ -503,23 +503,22 @@ const PLATFORMS = {
         );
         const item = d?.data?.[0];
         if (!item?.url) throw new Error('官方无直链');
-        // 关键：官方接口对会员/版权曲有时返回「试听片段」（约 30~40 秒），
-        // 特征是 freeTrialInfo 非空、或 size 明显偏小（正常 320k 约 4MB/分钟）。
-        // 试听片段若参与竞速会先胜出，导致整首歌只播几十秒。这里主动判为无效，
-        // 让并发的 Meting 完整版胜出（优化前 Meting 优先，故旧版正常）。
+        // 官方接口对会员/版权曲有时返回「试听片段」（~40秒）。标记后交由竞速逻辑
+        // 让完整版优先，勿在此直接 reject——否则当 Meting 也无完整版时会员曲将完全播不了。
         const ft = item.freeTrialInfo;
         const size = Number(item.size || 0);
-        if (ft && (ft.start != null || ft.end != null)) throw new Error('官方返回试听片段');
-        if (size > 0 && size < 900_000) throw new Error('官方直链疑似试听片段(过小)');
         const url = httpsUrl(item.url);
         const realBr = Number(item.br || 0);
-        return { url, quality: realBr >= 320000 ? '320k' : '128k', _via: 'official' };
+        const base = { url, quality: realBr >= 320000 ? '320k' : '128k', _via: 'official' };
+        if (ft && (ft.start != null || ft.end != null)) base._trial = true;
+        else if (size > 0 && size < 900_000) base._trial = true;
+        return await markTrial(base, base.quality);
       })();
 
       const viaMeting = (async () => {
         const url = await metingUrl(id);
         if (!url) throw new Error('meting 无直链');
-        return { url, quality: '320k', _via: 'meting' };
+        return await markTrial({ url, quality: '320k', _via: 'meting' }, '320k');
       })();
 
       // 谁先拿到有效直链就用谁（路由层 STREAM_CACHE 会对最终结果再缓存一层）
@@ -639,7 +638,8 @@ const PLATFORMS = {
           10000
         );
         if (d?.url) {
-          return { url: d.url, quality: Number(d.bitRate) >= 320 ? '320k' : '128k' };
+          const q = Number(d.bitRate) >= 320 ? '320k' : '128k';
+          return await markTrial({ url: d.url, quality: q }, q);
         }
       } catch {}
       // 2) 跨平台回退：用曲目自身的「歌名+歌手」在网易云找同曲。ID 自解释，不依赖任何上游元数据接口。
@@ -1092,7 +1092,7 @@ const PLATFORMS = {
         .trim() || name;
       const ck = `${mainName}|${br}`;
       const hit = MG_CACHE.get(ck);
-      if (hit && Date.now() - hit.t < MG_CACHE_TTL) return hit.url;
+      if (hit && Date.now() - hit.t < (hit.ttl || MG_CACHE_TTL)) return hit.result;
 
       const d = await jget(
         `https://oiapi.net/api/MiGu_Music?msg=${encodeURIComponent(mainName)}&br=${br}&n=1`
@@ -1124,8 +1124,11 @@ const PLATFORMS = {
         }
       }
       if (!ok) throw new Error('咪咕版权不匹配（疑似串歌）');
-      MG_CACHE.set(ck, { url: data.url, t: Date.now() });
-      return data.url;
+      // oiapi 偶尔给试听片段（freetyst 域名），探测大小打标记；试听只缓存 30 秒。
+      const q = br === 'HQ' ? '320k' : (br === 'PQ' ? '128k' : 'flac');
+      const result = await markTrial({ url: data.url, quality: q }, q);
+      MG_CACHE.set(ck, { result, t: Date.now(), ttl: result._trial ? 30_000 : MG_CACHE_TTL });
+      return result;
     },
     async lyrics(raw) {
       const { copyrightId, name } = parseMiguId(raw);
@@ -1418,13 +1421,22 @@ function firstResolve(promises) {
     let settled = false;
     let remaining = list.length;
     let firstErr = null;
-    const done = () => { if (--remaining === 0 && !settled) reject(firstErr || new Error('所有通道均失败')); };
+    let firstTrial = null; // 第一个试听片段，仅作兜底
+    const finish = (v) => { if (settled) return; settled = true; resolve(v); };
+    const done = () => {
+      if (--remaining === 0 && !settled) {
+        if (firstTrial) resolve(firstTrial); // 全是试听片段 → 退回试听，保证能听
+        else reject(firstErr || new Error('所有通道均失败'));
+      }
+    };
     for (const p of list) {
       Promise.resolve(p).then(
         (v) => {
           if (settled) return;
-          if (v) { settled = true; resolve(v); }
-          else done();
+          if (!v) return done();
+          if (!v._trial) return finish(v); // 完整版：立即返回，保持速度优势
+          if (!firstTrial) firstTrial = v; // 试听片段：记下但先不返回，等完整版通道
+          done();
         },
         (e) => { if (!firstErr) firstErr = e; done(); }
       );
@@ -1466,6 +1478,25 @@ async function probeSize(url) {
   } catch {
     return null;
   }
+}
+
+/** 试听片段检测：按文件字节数反推可播放时长，短于 TRIAL_MAX_SEC 判为试听片段。
+ *  正常 320k≈40000B/s、128k≈16000B/s、flac≈180000B/s。用宽松的 16000B/s 估时长，
+ *  可覆盖各码率；试听片段普遍 30~40 秒（480~720KB），完整曲即使较短也 >1MB。
+ *  探测失败(size=null)时按「非试听」处理，避免误杀（宁可给可能完整的链接也不误拦）。
+ *  返回 { result, trial }：trial=true 仅作兜底，不应覆盖完整版。 */
+const TRIAL_MAX_SEC = 50;
+async function markTrial(result, quality) {
+  if (!result) return result;
+  const url = typeof result === 'string' ? result : result?.url;
+  if (!url) return result;
+  const obj = typeof result === 'string' ? { url, quality: quality || '320k' } : { ...result };
+  const size = await probeSize(url);
+  if (size != null && size > 0) {
+    const estSec = size / 16000; // 以最低码率估算，给出的时长是「上限」，偏保守
+    if (estSec < TRIAL_MAX_SEC) obj._trial = true;
+  }
+  return obj;
 }
 
 /** QQ → 网易云 同名曲回退 */
@@ -1635,12 +1666,21 @@ export default {
         return fail('not_found', `洛雪不支持的源: ${source}`, 404);
 
       // 直链缓存：同一首歌重复点播秒返回。歌名回退场景用 name 做 key。
+      // 完整版 TTL 5 分钟；试听片段只缓存 30 秒，避免长时间把短片段当成正常结果固化。
       const cacheKey = `${source}|${songmid || ('N:' + name + '|' + singer)}|${q}`;
       const hit = STREAM_CACHE.get(cacheKey);
-      if (hit && Date.now() - hit.t < STREAM_CACHE_TTL) {
+      if (hit && Date.now() - hit.t < (hit.ttl || STREAM_CACHE_TTL)) {
         return json(hit.v);
       }
-      const save = (v) => { STREAM_CACHE.set(cacheKey, { v, t: Date.now() }); return json(v); };
+      // 入参为原始 res（可能带 _trial 内部标记）；对外只回传 url/quality，剥离内部字段。
+      const save = (res) => {
+        const v = typeof res === 'string'
+          ? { url: res, quality: q }
+          : { url: res.url, quality: res.quality || q };
+        const ttl = res && res._trial ? 30_000 : STREAM_CACHE_TTL;
+        STREAM_CACHE.set(cacheKey, { v, t: Date.now(), ttl });
+        return json(v);
+      };
 
       // 歌一刀等客户端的酷我/咪咕 musicInfo 常不带可用 ID，只给歌名。
       // 无 songmid 但有歌名时，直接用歌名跨平台回退（搜网易云同曲拿直链）。
@@ -1648,11 +1688,7 @@ export default {
         if (name) {
           try {
             const res = await crossResolveByInfo(name, singer, q);
-            const streamUrl = typeof res === 'string' ? res : res?.url;
-            if (streamUrl) {
-              const actual = typeof res === 'string' ? q : res.quality || q;
-              return save({ url: streamUrl, quality: actual });
-            }
+            if (res && (typeof res === 'string' ? res : res?.url)) return save(res);
           } catch {}
         }
         return fail('not_found', `缺少 songmid 且歌名回退失败 (name=${name || '空'})`, 404);
@@ -1664,11 +1700,7 @@ export default {
       for (const qq of chain) {
         try {
           const res = await p.stream(raw, qq);
-          const streamUrl = typeof res === 'string' ? res : res?.url;
-          if (streamUrl) {
-            const actual = typeof res === 'string' ? qq : res.quality || qq;
-            return save({ url: streamUrl, quality: actual });
-          }
+          if (res && (typeof res === 'string' ? res : res?.url)) return save(res);
         } catch (e) {
           errors.push(`${qq}: ${e.message}`);
         }
@@ -1677,11 +1709,7 @@ export default {
       if (name) {
         try {
           const res = await crossResolveByInfo(name, singer, q);
-          const streamUrl = typeof res === 'string' ? res : res?.url;
-          if (streamUrl) {
-            const actual = typeof res === 'string' ? q : res.quality || q;
-            return save({ url: streamUrl, quality: actual });
-          }
+          if (res && (typeof res === 'string' ? res : res?.url)) return save(res);
         } catch {}
       }
       return fail('not_found', `洛雪取流失败 [${errors.join(' | ')}]`, 404);
