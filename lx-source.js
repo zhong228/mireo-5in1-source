@@ -10,8 +10,18 @@
   // __BASE_URL__ 由服务端在返回脚本时替换为实际 Worker 地址
   const BASE = '__BASE_URL__'
 
-  // 兼容各端 resp.body 类型：object / string / ArrayBuffer / Uint8Array
-  // 用鸭子类型判断，不依赖 ArrayBuffer/Uint8Array 全局构造器（部分移动端引擎缺失会致脚本崩溃）
+  // 兼容各端 resp.body 类型：object / string / ArrayBuffer / Uint8Array / 类数组
+  // 用鸭子类型判断，不依赖全局构造器（部分移动端 JS 引擎缺失会致脚本崩溃）。
+  // 关键：iOS 原生桥常把 HTTP 响应字节直接包成 ArrayBuffer 给 JS，必须正确解码，
+  // 否则 parseBody 返回 null → 误报「无播放地址」→ 客户端显示「无可用音源」。
+  const bytesToString = (view) => {
+    let s = ''
+    try {
+      const len = view.length != null ? view.length : view.byteLength
+      for (let i = 0; i < len; i++) s += String.fromCharCode(view[i])
+      return s
+    } catch (e) { return '' }
+  }
   const parseBody = (b) => {
     if (b == null) return null
     if (typeof b === 'string') {
@@ -20,31 +30,52 @@
     if (typeof b !== 'object') return null
     // 有 url 字段 => 已经是解析好的对象，直接用
     if (b.url != null || b.error != null) return b
+    // ArrayBuffer：无 length、无数字下标，但有 byteLength，需要用 Uint8Array 视图解码
+    // 不依赖全局 Uint8Array 构造器，走鸭子类型：有 slice 的是 buffer，用 byteLength 逐字节取
+    try {
+      if (b.byteLength != null && b.length == null) {
+        // 尝试用 slice 拿到字节（ArrayBuffer 原生方法）
+        let bytes = b
+        if (typeof b.slice === 'function') {
+          try { bytes = new Uint8Array(b.slice(0)) } catch (e) {
+            // 无 Uint8Array 时，用 DataView 兜底
+            try { const dv = new DataView(b); const arr = []; for (let i = 0; i < dv.byteLength; i++) arr.push(dv.getUint8(i)); bytes = arr } catch (e2) { return null }
+          }
+        }
+        const s = bytesToString(bytes)
+        try { return JSON.parse(s) } catch (e) { return null }
+      }
+    } catch (e) { return null }
     // 类数组/字节视图：有 length 且下标为数字
     try {
       const len = b.length
-      if (typeof len === 'number' && (len === 0 || typeof b[0] === 'number')) {
+      if (typeof len === 'number') {
         let s = ''
         for (let i = 0; i < len; i++) s += String.fromCharCode(b[i])
-        b = s
-      } else if (b.byteLength != null) {
-        return null
+        const t = s.trim()
+        if (t.charAt(0) === '{' || t.charAt(0) === '[') {
+          try { return JSON.parse(s) } catch (e) { return null }
+        }
       }
     } catch (e) { return null }
-    if (typeof b === 'string') {
-      try { return JSON.parse(b) } catch (e) { return null }
-    }
     return b
   }
 
+  // 诊断上报：把脚本内部结果回传服务端 KV（fire-and-forget，失败不影响主流程）
+  const report = (d) => {
+    try { request(BASE + '/lx/report?d=' + encodeURIComponent(String(d).slice(0, 300)), { method: 'GET', timeout: 5000 }, function () {}) } catch (e) {}
+  }
   const httpJson = (url) => new Promise((resolve, reject) => {
     request(url, { method: 'GET', timeout: 30000 }, (err, resp, bodyArg) => {
-      if (err) return reject(err)
+      if (err) { report('ERR req: ' + (err && err.message || err)); return reject(err) }
       const raw = resp && resp.body != null ? resp.body : bodyArg
       const body = parseBody(raw)
       if (!body || !body.url) {
-        return reject(new Error(body && body.error ? (body.error.message || '解析失败') : '无播放地址'))
+        const msg = body && body.error ? (body.error.message || '解析失败') : '无播放地址'
+        report('ERR body: ' + msg + ' | raw=' + String(raw && raw.length != null ? ('bytes:' + raw.length) : typeof raw))
+        return reject(new Error(msg))
       }
+      report('OK ' + (body.url || '').slice(0, 60))
       resolve(body.url)
     })
   })
