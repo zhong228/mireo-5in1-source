@@ -478,7 +478,12 @@ const PLATFORMS = {
 
     async stream(id, quality) {
       // 2026-12：旧第三方中转 yy.zddyr.top（DNS 失效）与 c.wwwweb.top（接口下线）均已停服。
-      // 首选网易云官方 player/url 接口：从任意出口可直连，免费曲返回 320k CDN 直链。
+      // 首选 Meting 公益 API：能解版权曲/灰色曲（官方接口拿不到的），返回 302 CDN 直链。
+      {
+        const url = await metingUrl(id);
+        if (url) return { url, quality: '320k' };
+      }
+      // 其次网易云官方 player/url 接口：免费曲返回 320k CDN 直链。
       // 付费/版权曲 url 为 null，交由上层 QFALLBACK 降码率重试或跨平台回退。
       const brMap = { '128k': 128000, '320k': 320000, flac: 320000 };
       const br = brMap[quality] || 320000;
@@ -1403,6 +1408,22 @@ async function followFinal(url) {
     if (r.status === 206 || r.status === 200) return url;
   } catch {}
   return url;
+}
+
+/** Meting 公益 API（api.injahow.cn）：返回 302 Location 指向网易云 CDN 直链。
+ *  关键价值：能解析网易云官方接口拿不到的版权曲/灰色曲（实测 169185/60263 均 302 + Range 206）。
+ *  免 key、无地区限制；读 Location 而非跟随，避免把音频字节流下载到 Worker。 */
+async function metingUrl(id) {
+  try {
+    const r = await req(
+      `https://api.injahow.cn/meting/?server=netease&type=url&id=${encodeURIComponent(id)}`,
+      { redirect: 'manual' },
+      12000
+    );
+    const loc = r.headers.get('location');
+    if (loc && /^https?:\/\//i.test(loc)) return httpsUrl(loc);
+  } catch {}
+  return null;
 }
 
 /** 手动分步跟随重定向：某些上游（Audius）有两级 302/307，fetch 自动跟随整体易超时，
