@@ -76,6 +76,11 @@ const MG_CACHE_TTL = 5 * 60 * 1000;
 const KW_CAR_CACHE = new Map();
 const KW_CAR_CACHE_TTL = 10 * 60 * 1000;
 
+// 通用取流直链缓存：热门歌曲重复点播秒返回，避免每次都打上游。
+// key 用 source+songmid+音质，TTL 5 分钟（网易云 CDN 直链有效期约 20 分钟，5 分钟安全）。
+const STREAM_CACHE = new Map();
+const STREAM_CACHE_TTL = 5 * 60 * 1000;
+
 /** 酷狗 ID 里编码歌名+歌手：解析接口在 Cloudflare 出口常被限流，需要自解释以便跨平台回退 */
 const kgId = (hash, title, artist) => `kg_${hash}_${b64url(`${clean(title)}|${clean(artist)}`)}`;
 
@@ -477,17 +482,12 @@ const PLATFORMS = {
     },
 
     async stream(id, quality) {
-      // 2026-12：旧第三方中转 yy.zddyr.top（DNS 失效）与 c.wwwweb.top（接口下线）均已停服。
-      // 首选 Meting 公益 API：能解版权曲/灰色曲（官方接口拿不到的），返回 302 CDN 直链。
-      {
-        const url = await metingUrl(id);
-        if (url) return { url, quality: '320k' };
-      }
-      // 其次网易云官方 player/url 接口：免费曲返回 320k CDN 直链。
-      // 付费/版权曲 url 为 null，交由上层 QFALLBACK 降码率重试或跨平台回退。
+      // 并发取流：官方接口（免费曲快）+ Meting（能解版权曲）同时发起，谁先拿到直链用谁，
+      // 显著降低首包延迟。两条都失败才抛错。旧中转 yy.zddyr.top 已停服，不再白等。
       const brMap = { '128k': 128000, '320k': 320000, flac: 320000 };
       const br = brMap[quality] || 320000;
-      try {
+
+      const viaOfficial = (async () => {
         const d = await jget(
           'https://music.163.com/api/song/enhance/player/url',
           {
@@ -502,20 +502,20 @@ const PLATFORMS = {
           12000
         );
         const item = d?.data?.[0];
-        if (item?.url) {
-          // iOS ATS 会拦 http，统一升级为 https（music.126.net 支持，实测 206）
-          const url = httpsUrl(item.url);
-          const realBr = Number(item.br || 0);
-          const realQ = realBr >= 320000 ? '320k' : '128k';
-          return { url, quality: realQ };
-        }
-      } catch {}
-      // 兜底：保留旧中转（若个别地区恢复），失败则由上层处理
-      try {
-        const d = await jget(`https://yy.zddyr.top/lx/api/?source=wy&songmid=${id}&quality=${quality}`);
-        if (d?.url) return httpsUrl(d.url);
-      } catch {}
-      throw new Error('网易云解析失败（官方接口无直链，多为付费/版权曲）');
+        if (!item?.url) throw new Error('官方无直链');
+        const url = httpsUrl(item.url);
+        const realBr = Number(item.br || 0);
+        return { url, quality: realBr >= 320000 ? '320k' : '128k', _via: 'official' };
+      })();
+
+      const viaMeting = (async () => {
+        const url = await metingUrl(id);
+        if (!url) throw new Error('meting 无直链');
+        return { url, quality: '320k', _via: 'meting' };
+      })();
+
+      // 谁先拿到有效直链就用谁（路由层 STREAM_CACHE 会对最终结果再缓存一层）
+      return await firstResolve([viaOfficial, viaMeting]);
     },
     async lyrics(id) {
       const d = await jget(
@@ -634,14 +634,7 @@ const PLATFORMS = {
           return { url: d.url, quality: Number(d.bitRate) >= 320 ? '320k' : '128k' };
         }
       } catch {}
-      // 2) 第三方中转（多数已停服，留作回退）
-      try {
-        const d = await jget(
-          `https://yy.zddyr.top/lx/api/?source=kg&mainHash=${hash}&quality=${quality === 'flac' ? 'flac' : quality}`
-        );
-        if (d?.url) return d.url;
-      } catch {}
-      // 3) 跨平台回退：用曲目自身的「歌名+歌手」在网易云找同曲。ID 自解释，不依赖任何上游元数据接口。
+      // 2) 跨平台回退：用曲目自身的「歌名+歌手」在网易云找同曲。ID 自解释，不依赖任何上游元数据接口。
       if (info) {
         const res = await crossResolveByInfo(info.title, info.artist, quality);
         if (res) return res;
@@ -769,7 +762,8 @@ const PLATFORMS = {
             `https://mobi.kuwo.cn/mobi.s?f=web&user=${user}` +
             `&source=kwplayerhd_ar_4.3.0.8_tianbao_T1A_qirui.apk` +
             `&type=convert_url_with_sign&br=2000kflac&rid=${encodeURIComponent(rid)}`;
-          const d = await jget(u, { headers: { 'User-Agent': 'Dart/2.19 (dart:io)' } }, 10000);
+          // CF 出口到 mobi 稳定被拒（407/限流），5 秒快速失败即可，避免拖慢首包
+          const d = await jget(u, { headers: { 'User-Agent': 'Dart/2.19 (dart:io)' } }, 5000);
           const raw = d?.data?.url;
           const dur = Number(d?.data?.duration || 0);
           if (raw && raw !== 'None' && dur > 0) {
@@ -788,15 +782,8 @@ const PLATFORMS = {
         return { url: carUrl, quality: 'flac' };
       }
 
-      // ---- 回退1：旧中转（多数已停服，留作兜底） ----
-      const q = { '128k': '128k', '320k': '320k', flac: 'flac' }[quality] || '320k';
-      try {
-        const d = await jget(`https://yy.zddyr.top/lx/api/?source=kw&rid=${rid}&quality=${q}`);
-        if (d?.url) return httpsUrl(await followFinal(d.url));
-      } catch {}
-
-      // ---- 回退2：酷我官方通道在 Cloudflare 出口被拒（407/限流），
-      //     用歌名跨平台回退到网易云官方接口 ----
+      // ---- 回退：酷我官方通道在 Cloudflare 出口被拒（407/限流），
+      //     用歌名跨平台回退到网易云官方接口。旧中转已停服，不再白等 ----
       if (info) {
         const res = await crossResolveByInfo(info.title, info.artist, quality);
         if (res) return res;
@@ -965,20 +952,8 @@ const PLATFORMS = {
     },
 
     async stream(id, quality) {
-      // 1) 直连 QQ 解析通道
-      try {
-        const d = await jget('https://c.wwwweb.top/music/url', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source: 'tx', musicId: String(id), quality }),
-        });
-        if (d?.url) {
-          const size = await probeSize(d.url);
-          // 小于 1MB 基本是 30 秒试听片段，判为无效
-          if (size === null || size > 1_000_000) return d.url;
-        }
-      } catch {}
-      // 2) 跨平台回退：QQ 免费直链已不可用，用「歌名+歌手」在网易云找同曲
+      // QQ 免费直链通道已全部停服，直接用「歌名+歌手」跨平台回退到网易云。
+      // 旧中转 c.wwwweb.top 已下线，不再白等超时。
       const fallback = await crossResolve(id, quality);
       if (fallback) return fallback;
       throw new Error('QQ 音乐暂无可用的完整音频（免费直链已被上游关闭）');
@@ -1426,6 +1401,29 @@ async function metingUrl(id) {
   return null;
 }
 
+/** 并发竞速：传入多个 Promise，返回第一个成功 resolve 出有效值的结果；全部失败才抛错。
+ *  用 Promise.race 语义，谁先完成谁胜出，不是按数组顺序等待。 */
+function firstResolve(promises) {
+  const list = promises.filter(Boolean);
+  if (!list.length) return Promise.reject(new Error('无可用通道'));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let remaining = list.length;
+    let firstErr = null;
+    const done = () => { if (--remaining === 0 && !settled) reject(firstErr || new Error('所有通道均失败')); };
+    for (const p of list) {
+      Promise.resolve(p).then(
+        (v) => {
+          if (settled) return;
+          if (v) { settled = true; resolve(v); }
+          else done();
+        },
+        (e) => { if (!firstErr) firstErr = e; done(); }
+      );
+    }
+  });
+}
+
 /** 手动分步跟随重定向：某些上游（Audius）有两级 302/307，fetch 自动跟随整体易超时，
  *  手动逐跳读 Location 更稳；返回最终 URL，失败则退回原始 URL。 */
 async function followRedirects(url, maxHops = 4) {
@@ -1470,21 +1468,18 @@ async function crossResolveByInfo(title, artist, quality) {
   if (!title) return null;
   try {
     const wy = await PLATFORMS.wy.search(`${title} ${artist || ''}`.trim(), 1);
-    const candidates = (wy.tracks || []).slice(0, 12);
-    // 网易云官方接口：免费曲给 320k 直链，版权曲任何码率都返回 null。
-    // 因此每个候选只试一次（320k 档），避免 12 首 × 3 码率 = 36 次请求导致超时。
-    for (const pick of candidates) {
-      const wyId = String(pick.id || '').replace(/^wy_/, '');
-      if (!wyId) continue;
-      try {
-        const res = await PLATFORMS.wy.stream(wyId, '320k');
-        const url = typeof res === 'string' ? res : res?.url;
-        if (url) {
-          const realQ = typeof res === 'string' ? '320k' : res.quality || '320k';
-          return { url, quality: realQ };
-        }
-      } catch {}
-    }
+    // 并发前 5 首候选取流：谁先拿到直链用谁，避免串行逐个等版权曲超时。
+    // 每首 stream 内部已并发官方+Meting。5 首足够覆盖同曲不同版本。
+    const candidates = (wy.tracks || []).slice(0, 5)
+      .map((p) => String(p.id || '').replace(/^wy_/, ''))
+      .filter(Boolean);
+    const tasks = candidates.map((wyId) => (async () => {
+      const res = await PLATFORMS.wy.stream(wyId, '320k');
+      const url = typeof res === 'string' ? res : res?.url;
+      if (!url) throw new Error('无直链');
+      return { url, quality: typeof res === 'string' ? '320k' : res.quality || '320k' };
+    })());
+    return await firstResolve(tasks);
   } catch {}
   return null;
 }
@@ -1631,6 +1626,14 @@ export default {
       if (!p || !['wy', 'kg', 'kw', 'tx', 'mg'].includes(source))
         return fail('not_found', `洛雪不支持的源: ${source}`, 404);
 
+      // 直链缓存：同一首歌重复点播秒返回。歌名回退场景用 name 做 key。
+      const cacheKey = `${source}|${songmid || ('N:' + name + '|' + singer)}|${q}`;
+      const hit = STREAM_CACHE.get(cacheKey);
+      if (hit && Date.now() - hit.t < STREAM_CACHE_TTL) {
+        return json(hit.v);
+      }
+      const save = (v) => { STREAM_CACHE.set(cacheKey, { v, t: Date.now() }); return json(v); };
+
       // 歌一刀等客户端的酷我/咪咕 musicInfo 常不带可用 ID，只给歌名。
       // 无 songmid 但有歌名时，直接用歌名跨平台回退（搜网易云同曲拿直链）。
       if (!songmid) {
@@ -1640,7 +1643,7 @@ export default {
             const streamUrl = typeof res === 'string' ? res : res?.url;
             if (streamUrl) {
               const actual = typeof res === 'string' ? q : res.quality || q;
-              return json({ url: streamUrl, quality: actual });
+              return save({ url: streamUrl, quality: actual });
             }
           } catch {}
         }
@@ -1656,7 +1659,7 @@ export default {
           const streamUrl = typeof res === 'string' ? res : res?.url;
           if (streamUrl) {
             const actual = typeof res === 'string' ? qq : res.quality || qq;
-            return json({ url: streamUrl, quality: actual });
+            return save({ url: streamUrl, quality: actual });
           }
         } catch (e) {
           errors.push(`${qq}: ${e.message}`);
@@ -1669,7 +1672,7 @@ export default {
           const streamUrl = typeof res === 'string' ? res : res?.url;
           if (streamUrl) {
             const actual = typeof res === 'string' ? q : res.quality || q;
-            return json({ url: streamUrl, quality: actual });
+            return save({ url: streamUrl, quality: actual });
           }
         } catch {}
       }
