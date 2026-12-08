@@ -1,7 +1,7 @@
 /**
  * @name 消遣音源
  * @description 网易云/酷狗/酷我/QQ/咪咕 五平台聚合，复用自建音源取流
- * @version 1.1.0
+ * @version 1.1.1
  * @author zhong228
  * @homepage https://github.com/zhong228/mireo-5in1-source
  */
@@ -144,4 +144,6 @@
 
   // status:true 对齐歌一刀(KMusic)内置音源规范，确保客户端判定脚本注册成功
   send(EVENT_NAMES.inited, { status: true, openDevTools: false, sources })
+  // 初始化上报：客户端真正加载到本脚本并跑完 inited 才会触发，便于区分「缓存旧脚本」与「服务端问题」
+  report('INIT v1.1.1 sources=' + Object.keys(sources).join(','))
 })()
