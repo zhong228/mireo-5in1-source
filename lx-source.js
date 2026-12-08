@@ -1,7 +1,7 @@
 /**
  * @name 消遣音源
  * @description 网易云/酷狗/酷我/QQ/咪咕 五平台聚合，复用自建音源取流
- * @version 1.1.2
+ * @version 1.1.3
  * @author zhong228
  * @homepage https://github.com/zhong228/mireo-5in1-source
  */
@@ -117,10 +117,9 @@
     mg: (m, q) => call('mg', m, q, ['copyrightId', 'contentId', 'songmid', 'mid', 'id']),
   }
 
-  // 音质档严格对齐洛雪官方规范：有效值仅 128k/320k/flac/flac24bit。
-  // 声明 hires/atmos/master/sky/jyeffect/jymaster 等内部档位名，客户端不认识，
-  // 音质测试会逐档尝试并卡在无效档位上直到 20 秒超时 → 误报 FAIL。收敛到 4 档消除此问题。
-  const FULL_Q = ['128k', '320k', 'flac', 'flac24bit']
+  // 音质档：歌一刀(KMusic)需声明齐全档位才认可该源，否则判「无可用音源」；
+  // 洛雪超时已通过脚本侧 12 秒超时解决（比客户端 20 秒短），故恢复全档位兼容两者。
+  const FULL_Q = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master', 'sky', 'jyeffect', 'jymaster']
   const qualitys = {
     wy: FULL_Q,
     kg: FULL_Q,
@@ -130,6 +129,8 @@
   }
 
   on(EVENT_NAMES.request, ({ source, action, info }) => {
+    // 入口诊断：歌一刀若调用到脚本，这里必定上报。查不到即客户端没触发脚本。
+    report('REQ source=' + source + ' action=' + action + ' infoKeys=' + (info ? Object.keys(info).join(',') : 'none') + ' mid=' + String((info && info.musicInfo && (info.musicInfo.songmid || info.musicInfo.mid || info.musicInfo.rid || info.musicInfo.hash || info.musicInfo.id)) || ''))
     if (action !== 'musicUrl') return Promise.reject(new Error('不支持的操作: ' + action))
     if (!apis[source]) return Promise.reject(new Error('不支持的源: ' + source))
     const m = (info && info.musicInfo) || {}
