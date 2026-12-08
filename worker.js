@@ -1584,7 +1584,10 @@ async function crossResolveByInfo(title, artist, quality) {
       const res = await PLATFORMS.wy.stream(wyId, '320k');
       const url = typeof res === 'string' ? res : res?.url;
       if (!url) throw new Error('无直链');
-      return { url, quality: typeof res === 'string' ? '320k' : res.quality || '320k' };
+      // 必须保留 _trial：竞速 firstResolve 靠它实现「完整版优先、试听兜底」。
+      // 之前构造新对象时丢掉该标记，导致网易云试听片段被当成完整版立即返回 → 只播 40 秒。
+      const trial = typeof res === 'object' ? !!res._trial : false;
+      return { url, quality: typeof res === 'string' ? '320k' : res.quality || '320k', _trial: trial };
     })());
     return await firstResolve(tasks);
   } catch {}
