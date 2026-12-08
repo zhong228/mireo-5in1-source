@@ -1788,6 +1788,18 @@ export default {
       if (hit && Date.now() - hit.t < (hit.ttl || STREAM_CACHE_TTL)) {
         return json(hit.v);
       }
+      // 跨实例持久化缓存：Worker 多实例内存不共享，首次取流后写 KV，
+      // 其他实例再点同一首歌直接亚秒命中，避免重复走 2~6 秒的跨平台搜索。
+      const kvKey = 'stream:' + encodeURIComponent(cacheKey);
+      if (env && env.LX_DIAG) {
+        try {
+          const cached = await env.LX_DIAG.get(kvKey, 'json');
+          if (cached && cached.v && cached.v.url && Date.now() - cached.t < (cached.ttl || STREAM_CACHE_TTL)) {
+            STREAM_CACHE.set(cacheKey, cached); // 回填本地内存，后续本实例直接命中
+            return json(cached.v);
+          }
+        } catch {}
+      }
       // 入参为原始 res（可能带 _trial 内部标记）；对外只回传 url/quality，剥离内部字段。
       const save = (res) => {
         let v = typeof res === 'string'
@@ -1806,7 +1818,12 @@ export default {
           } catch {}
         }
         const ttl = res && res._trial ? 30_000 : STREAM_CACHE_TTL;
-        STREAM_CACHE.set(cacheKey, { v, t: Date.now(), ttl });
+        const rec = { v, t: Date.now(), ttl };
+        STREAM_CACHE.set(cacheKey, rec);
+        // 试听片段不写 KV（避免 30 秒短料固化到跨实例缓存），完整版写入供其他实例命中
+        if (env && env.LX_DIAG && !(res && res._trial)) {
+          try { env.LX_DIAG.put(kvKey, JSON.stringify(rec), { expirationTtl: 300 }).catch(() => {}); } catch {}
+        }
         diagPush(env, { result: 'OK', source, type: q, songmid, name, trial: !!(res && res._trial), host: (() => { try { return new URL(v.url).hostname } catch { return '?' } })() });
         return json(v);
       };
@@ -1830,6 +1847,23 @@ export default {
       const raw = lxBuildRaw(source, songmid, name, singer);
       const chain = (QFALLBACK[q] || [q]).filter((x) => p.qualities.includes(x));
       const errors = [];
+      // QQ/酷狗/酷我的本平台免费直链通道已停服，逐档串行尝试只会每档白等超时(6s)，
+      // 全失败后才歌名回退 → 典型 5~6 秒才出结果，点播明显卡。
+      // 改为「本平台各档 + 歌名回退」全部并发竞速，谁先拿到直链用谁，典型降到 2~3 秒。
+      if (['kw', 'kg', 'tx'].includes(source)) {
+        const tasks = chain.map((qq) =>
+          Promise.resolve()
+            .then(() => p.stream(raw, qq))
+            .catch((e) => { errors.push(`${qq}: ${e.message}`); return null; })
+        );
+        if (name) tasks.push(Promise.resolve().then(() => crossResolveByInfo(name, singer, q)).catch(() => null));
+        try {
+          const res = await firstResolve(tasks);
+          if (res && (typeof res === 'string' ? res : res?.url)) return save(res);
+        } catch {}
+        return saveFail('not_found', `洛雪取流失败(并发) [${errors.join(' | ')}]`);
+      }
+      // 网易/咪咕：本平台直链正常，保持串行、优先完整版语义
       for (const qq of chain) {
         try {
           const res = await p.stream(raw, qq);
