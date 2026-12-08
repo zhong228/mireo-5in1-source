@@ -1,7 +1,7 @@
 /**
  * @name 消遣音源
  * @description 网易云/酷狗/酷我/QQ/咪咕 五平台聚合，复用自建音源取流
- * @version 1.1.1
+ * @version 1.1.2
  * @author zhong228
  * @homepage https://github.com/zhong228/mireo-5in1-source
  */
@@ -66,7 +66,9 @@
     try { request(BASE + '/lx/report?d=' + encodeURIComponent(String(d).slice(0, 300)), { method: 'GET', timeout: 5000 }, function () {}) } catch (e) {}
   }
   const httpJson = (url) => new Promise((resolve, reject) => {
-    request(url, { method: 'GET', timeout: 30000 }, (err, resp, bodyArg) => {
+    // 超时压到 12 秒：洛雪音质测试客户端侧总超时约 20 秒，脚本必须比它早失败，
+    // 否则客户端先判定超时跳过，即使服务端稍后返回也来不及。
+    request(url, { method: 'GET', timeout: 12000 }, (err, resp, bodyArg) => {
       if (err) { report('ERR req: ' + (err && err.message || err)); return reject(err) }
       const raw = resp && resp.body != null ? resp.body : bodyArg
       const body = parseBody(raw)
@@ -115,8 +117,10 @@
     mg: (m, q) => call('mg', m, q, ['copyrightId', 'contentId', 'songmid', 'mid', 'id']),
   }
 
-  // 音质档对齐 ikun/歌一刀官方音源，声明齐全客户端才会把点播请求交给本脚本。
-  const FULL_Q = ['128k', '320k', 'flac', 'flac24bit', 'hires', 'atmos', 'master', 'sky', 'jyeffect', 'jymaster']
+  // 音质档严格对齐洛雪官方规范：有效值仅 128k/320k/flac/flac24bit。
+  // 声明 hires/atmos/master/sky/jyeffect/jymaster 等内部档位名，客户端不认识，
+  // 音质测试会逐档尝试并卡在无效档位上直到 20 秒超时 → 误报 FAIL。收敛到 4 档消除此问题。
+  const FULL_Q = ['128k', '320k', 'flac', 'flac24bit']
   const qualitys = {
     wy: FULL_Q,
     kg: FULL_Q,
@@ -145,5 +149,5 @@
   // status:true 对齐歌一刀(KMusic)内置音源规范，确保客户端判定脚本注册成功
   send(EVENT_NAMES.inited, { status: true, openDevTools: false, sources })
   // 初始化上报：客户端真正加载到本脚本并跑完 inited 才会触发，便于区分「缓存旧脚本」与「服务端问题」
-  report('INIT v1.1.1 sources=' + Object.keys(sources).join(','))
+  report('INIT v1.1.2 sources=' + Object.keys(sources).join(','))
 })()
