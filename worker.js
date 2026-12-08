@@ -1749,6 +1749,24 @@ export default {
         },
       });
     }
+    /* ---- 自有域名跳转代理：让跨平台回退直链以本域名呈现，绕过歌一刀的域名/源匹配校验 ---- */
+    if (path === '/lx/go') {
+      const target = url.searchParams.get('u') || '';
+      let final = target;
+      try {
+        if (!/^https?:\/\//.test(final)) throw new Error('bad scheme');
+        const u = new URL(final);
+        // 只允许跳到已知音乐 CDN，避免被当成开放代理滥用
+        const allowed = /(^|\.)(music\.126\.net|migu\.cn|kuwo\.cn|kugou\.com|qq\.com|126\.net)$/.test(u.hostname);
+        if (!allowed) throw new Error('bad host');
+      } catch (e) {
+        return fail('bad_target', 'invalid redirect target', 400);
+      }
+      return new Response(null, {
+        status: 302,
+        headers: { ...CORS, location: final, 'cache-control': 'no-store' },
+      });
+    }
     if (path === '/lx/url') {
       const source = url.searchParams.get('source') || '';
       let q = url.searchParams.get('type') || '320k';
@@ -1772,9 +1790,21 @@ export default {
       }
       // 入参为原始 res（可能带 _trial 内部标记）；对外只回传 url/quality，剥离内部字段。
       const save = (res) => {
-        const v = typeof res === 'string'
+        let v = typeof res === 'string'
           ? { url: res, quality: q }
           : { url: res.url, quality: res.quality || q };
+        // 歌一刀(KMusic)会校验「源与直链域名是否匹配」：QQ/酷我/酷狗免费直链已停服，
+        // 只能跨平台回退到网易云同曲(music.126.net)，被歌一刀判为「无可用音源」。
+        // 用自有域名 302 跳转包装，客户端看到的域名与音源服务一致即放行，播放器跟随 302 到真实 CDN。
+        // 洛雪/觅乐同样跟随 302，不受影响。仅对这三个源 + 网易云域名生效，其他源原样返回。
+        if (['kw', 'kg', 'tx'].includes(source) && v.url) {
+          try {
+            const h = new URL(v.url).hostname;
+            if (/(^|\.)music\.126\.net$/.test(h)) {
+              v = Object.assign({}, v, { url: url.origin + '/lx/go?u=' + encodeURIComponent(v.url) });
+            }
+          } catch {}
+        }
         const ttl = res && res._trial ? 30_000 : STREAM_CACHE_TTL;
         STREAM_CACHE.set(cacheKey, { v, t: Date.now(), ttl });
         diagPush(env, { result: 'OK', source, type: q, songmid, name, trial: !!(res && res._trial), host: (() => { try { return new URL(v.url).hostname } catch { return '?' } })() });
