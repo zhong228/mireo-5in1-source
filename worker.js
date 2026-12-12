@@ -1604,31 +1604,74 @@ const PLATFORMS = {
       };
     },
     async stream(raw, quality) {
-      // raw = item_id（可能带 qs_ 前缀）
+      // raw = item_id / 榜单 track_id（可能带 qs_ 前缀）
+      // 关键：榜单/歌单曲目 id 走 seo_track 只返回 30 秒试听；搜索结果的 item_id 才返回完整版。
+      // 因此这里在拿到短试听时，用「歌名+歌手」搜索换取 item_id 二次取流，拿完整版。
       const id = String(raw).replace(/^qs_/, '');
-      const d = await jget(
-        `${QS_TRACK_API}?track_id=${encodeURIComponent(id)}&device_platform=web`,
-        { headers: { 'User-Agent': QS_UA, 'Referer': 'https://www.douyin.com/' } },
-        12000
-      );
-      const vmRaw = d?.track_player?.video_model;
-      if (!vmRaw) throw new Error('汽水无播放源');
-      let vm;
-      try { vm = typeof vmRaw === 'string' ? JSON.parse(vmRaw) : vmRaw; } catch { throw new Error('汽水播放源解析失败'); }
-      const list = vm?.video_list || [];
-      if (!list.length) throw new Error('汽水无音频档位');
-      // 按码率选档：320k→取最高(highest)，128k→取较高(higher)，缺失则退回码率最高者
-      const byQ = (q) => {
-        const want = q === '320k' ? 'highest' : 'higher';
-        const exact = list.find((v) => v?.video_meta?.quality === want);
-        if (exact) return exact;
-        return list.slice().sort((a, b) => (b?.video_meta?.bitrate || 0) - (a?.video_meta?.bitrate || 0))[0];
+
+      // 取某 id 的播放数据：{ url, quality, duration, track }
+      const fetchStream = async (trackId) => {
+        const d = await jget(
+          `${QS_TRACK_API}?track_id=${encodeURIComponent(trackId)}&device_platform=web`,
+          { headers: { 'User-Agent': QS_UA, 'Referer': 'https://www.douyin.com/' } },
+          12000
+        );
+        const vmRaw = d?.track_player?.video_model;
+        if (!vmRaw) throw new Error('汽水无播放源');
+        let vm;
+        try { vm = typeof vmRaw === 'string' ? JSON.parse(vmRaw) : vmRaw; } catch { throw new Error('汽水播放源解析失败'); }
+        const list = vm?.video_list || [];
+        if (!list.length) throw new Error('汽水无音频档位');
+        // 按码率选档：320k→取最高(highest)，128k→取较高(higher)，缺失则退回码率最高者
+        const byQ = (q) => {
+          const want = q === '320k' ? 'highest' : 'higher';
+          const exact = list.find((v) => v?.video_meta?.quality === want);
+          if (exact) return exact;
+          return list.slice().sort((a, b) => (b?.video_meta?.bitrate || 0) - (a?.video_meta?.bitrate || 0))[0];
+        };
+        const pick = byQ(quality) || list[0];
+        const u = pick?.main_url || pick?.backup_url;
+        const br = Number(pick?.video_meta?.bitrate || 0);
+        return {
+          url: u ? httpsUrl(u) : null,
+          quality: br >= 200000 ? '320k' : '128k',
+          duration: Number(vm?.video_duration) || 0, // 秒；30/51/60 多为试听
+          track: d?.seo_track?.track || null,
+        };
       };
-      const pick = byQ(quality) || list[0];
-      const url = pick?.main_url || pick?.backup_url;
-      if (!url) throw new Error('汽水无直链');
-      const br = Number(pick?.video_meta?.bitrate || 0);
-      return { url: httpsUrl(url), quality: br >= 200000 ? '320k' : '128k' };
+
+      let r = await fetchStream(id);
+      if (!r.url) throw new Error('汽水无直链');
+
+      // 判定试听：video_duration ≤ 60 秒视为片段（汽水试听固定 30/51/60 秒）
+      if (r.duration > 0 && r.duration <= 60 && r.track) {
+        const name = String(r.track.name || '').trim();
+        const artist = Array.isArray(r.track.artists) && r.track.artists.length ? String(r.track.artists[0].name || '') : '';
+        const kw = `${name} ${artist}`.trim();
+        if (name && kw) {
+          try {
+            const s = await jget(
+              `${QS_SEARCH_API}?keyword=${encodeURIComponent(kw)}&search_type=music&limit=5&real_offset=0&search_source=qishui`,
+              { headers: { 'User-Agent': QS_UA, 'Referer': 'https://www.douyin.com/' } },
+              12000
+            );
+            const items = (s?.data?.list || []).filter((t) => t?.item_id && t?.title);
+            // 优先选与歌名完全一致、且非 VIP-only 的条目
+            const cand = items.find((t) => clean(t.title) === clean(name) && !t?.qishui_label_info?.only_vip_playable)
+              || items.find((t) => clean(t.title) === clean(name))
+              || items[0];
+            if (cand) {
+              let r2 = await fetchStream(String(cand.item_id));
+              // 二次取流拿到明显更长的版本 → 采用完整版
+              if (r2.url && r2.duration > r.duration) r = r2;
+            }
+          } catch { /* 搜索失败则保留试听结果 */ }
+        }
+      }
+
+      // 仍为短片段则如实标注试听，供上层竞速「完整版优先」与诊断使用
+      const trial = r.duration > 0 && r.duration <= 60;
+      return { url: r.url, quality: r.quality, duration: r.duration, _trial: trial };
     },
     async lyrics(raw) {
       const id = String(raw).replace(/^qs_/, '');
