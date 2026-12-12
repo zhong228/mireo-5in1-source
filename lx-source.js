@@ -1,7 +1,7 @@
 /**
  * @name 消遣音源
- * @description 网易云/酷狗/酷我/QQ/咪咕 五平台聚合，复用自建音源取流
- * @version 1.1.3
+ * @description 网易云/酷狗/酷我/QQ/咪咕/汽水 六平台聚合，复用自建音源取流
+ * @version 1.2.0
  * @author zhong228
  * @homepage https://github.com/zhong228/mireo-5in1-source
  */
@@ -115,6 +115,7 @@
     kw: (m, q) => call('kw', m, q, ['rid', 'songmid', 'songid', 'id']),
     tx: (m, q) => call('tx', m, q, ['mid', 'songmid', 'songid', 'id']),
     mg: (m, q) => call('mg', m, q, ['copyrightId', 'contentId', 'songmid', 'mid', 'id']),
+    qs: (m, q) => call('qs', m, q, ['item_id', 'track_id', 'songmid', 'mid', 'id']),
   }
 
   // 音质档：歌一刀(KMusic)需声明齐全档位才认可该源，否则判「无可用音源」；
@@ -126,6 +127,7 @@
     kw: FULL_Q,
     tx: FULL_Q,
     mg: FULL_Q,
+    qs: FULL_Q,
   }
 
   on(EVENT_NAMES.request, ({ source, action, info }) => {
@@ -150,5 +152,5 @@
   // status:true 对齐歌一刀(KMusic)内置音源规范，确保客户端判定脚本注册成功
   send(EVENT_NAMES.inited, { status: true, openDevTools: false, sources })
   // 初始化上报：客户端真正加载到本脚本并跑完 inited 才会触发，便于区分「缓存旧脚本」与「服务端问题」
-  report('INIT v1.1.2 sources=' + Object.keys(sources).join(','))
+  report('INIT v1.2.0 sources=' + Object.keys(sources).join(','))
 })()
