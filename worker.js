@@ -170,6 +170,68 @@ function qsLyricToLrc(content) {
   return out.join('\n');
 }
 
+/* ---- 汽水发现页：官方榜单 / 推荐歌单（参考 qishui.js 的 getTopListDetail / getRecommendSheetsByTag） ---- */
+const QS_CHART_API = 'https://api5-lf.qishui.com/luna/charts';
+const QS_MIX_API = 'https://api5-lq.qishui.com/luna/discover/mix';
+const QS_PLAYLIST_API = 'https://api5-lq.qishui.com/luna/playlist/detail';
+// 汽水官方榜单 → 发现页分区。截图里的「热门单曲/新歌速递/电台推荐单曲」分别映射到热歌/新歌/欧美榜。
+const QS_RANKS = {
+  recommendedSongs: '7036274230471712007', // 每日推荐 → 热歌榜
+  hotSongs: '7036274230471712007',          // 热门单曲 → 热歌榜
+  newSongs: '7060812597884869927',          // 新歌速递 → 新歌榜
+  soaringSongs: '7061475546400005410',      // 飙升 → 欧美榜（汽水榜单目录无飙升榜，用欧美榜区分内容）
+};
+// 汽水封面对象 {uri, urls[], template_prefix} → 完整 URL
+function qsCover(cv, size = 300) {
+  if (!cv) return null;
+  if (typeof cv === 'string') return httpsUrl(cv);
+  const base = (cv.urls && cv.urls[0]) || 'https://p3-luna.douyinpic.com/img/';
+  const uri = cv.uri || '';
+  if (!uri) return null;
+  const tpl = cv.template_prefix ? `~${cv.template_prefix}-resize:${size}:${size}.png` : '';
+  return httpsUrl(String(base).replace(/\/$/, '') + '/' + uri + tpl);
+}
+// 榜单曲目映射：track.id 作为取流 ID，artists[] 拼歌手，duration 毫秒→秒
+function qsChartTrack(rankItem) {
+  const t = rankItem?.track || {};
+  const artists = (t.artists || []).map((a) => clean(a?.name)).filter(Boolean);
+  return {
+    id: `qs_${t.id || rankItem?.rank?.track_id || ''}`,
+    title: clean(t.name),
+    artist: artists.join(' / '),
+    album: clean(t.album?.name),
+    duration: Number(t.duration) ? Math.round(Number(t.duration) / 1000) : null,
+    artworkUrl: qsCover(t.album?.url_cover),
+    albumId: null,
+  };
+}
+// 推荐歌单映射：entity.playlist
+function qsPlaylist(res) {
+  const p = res?.entity?.playlist || res?.playlist || {};
+  return {
+    id: `qs_pl_${p.id || res?.resource_id || ''}`,
+    title: clean(p.title || p.public_title),
+    artist: clean(p.creator?.name || p.user?.name),
+    coverUrl: qsCover(p.url_cover || p.cover_url, 400),
+    description: clean(p.desc),
+    trackCount: Number(p.count_tracks || p.resource_cnt?.track_cnt) || null,
+  };
+}
+// 歌单曲目映射：playlist/detail 的 media_resources[].entity.track_wrapper.track
+function qsPlaylistTrack(item) {
+  const t = item?.entity?.track_wrapper?.track || item?.track || item?.media_resource?.track || {};
+  const artists = (t.artists || []).map((a) => clean(a?.name)).filter(Boolean);
+  return {
+    id: `qs_${t.id || item?.id || ''}`,
+    title: clean(t.name || t.title),
+    artist: artists.join(' / '),
+    album: clean(t.album?.name),
+    duration: Number(t.duration) ? Math.round(Number(t.duration) / 1000) : null,
+    artworkUrl: qsCover(t.album?.url_cover),
+    albumId: null,
+  };
+}
+
 /** Audius 公开 API（去中心化音乐平台，免登录、音频在 Cloudflare R2 上，支持 Range 206） */
 const AD_API = 'https://api.audius.co/v1';
 const AD_APP = 'mireo';
@@ -220,6 +282,21 @@ async function req(url, opt = {}, timeout = TIMEOUT) {
 
 async function jget(url, opt = {}, timeout = TIMEOUT) {
   const r = await req(url, opt, timeout);
+  const text = await r.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`上游返回非 JSON (HTTP ${r.status})`);
+  }
+}
+
+/** POST + JSON 解析（汽水推荐歌单/歌单详情用） */
+async function jpost(url, body, opt = {}, timeout = TIMEOUT) {
+  const r = await req(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(opt.headers || {}) },
+    body: JSON.stringify(body || {}),
+  }, timeout);
   const text = await r.text();
   try {
     return JSON.parse(text);
@@ -1473,7 +1550,45 @@ const PLATFORMS = {
     name: '汽水音乐',
     qualities: ['128k', '320k'],
     hasLyrics: true,
-    sections: ['recommendedSongs', 'hotSongs', 'newSongs'],
+    sections: ['recommendedSongs', 'hotSongs', 'newSongs', 'soaringSongs', 'playlists'],
+    /** 发现页歌曲分区：映射汽水官方榜单（热歌/新歌/欧美/音乐人） */
+    async discoverSongs(section, cursor) {
+      const rankId = QS_RANKS[section] || QS_RANKS.recommendedSongs;
+      const d = await jget(`${QS_CHART_API}/${rankId}?charge=0`, {}, 12000);
+      const ranks = d?.chart?.track_ranks || [];
+      const tracks = ranks.map(qsChartTrack).filter((t) => t.id && t.id !== 'qs_');
+      // 榜单一次返回 50 首，本地切片翻页（游标为偏移）
+      return pageOf(tracks, cursor);
+    },
+    /** 推荐歌单：mix 接口，解析 inner_block.resources[].entity.playlist */
+    async discoverPlaylists(cursor) {
+      const body = {
+        block_type: 'discover_playlist_mix',
+        feed_discover_extra: {},
+        latest_douyin_liked_playlist_show_ts: 0,
+        sub_channel_id: 0,
+      };
+      const d = await jpost(QS_MIX_API + '?charge=0', body, {}, 12000);
+      const blocks = d?.inner_block || d?.data?.inner_block || [];
+      const playlists = [];
+      for (const b of blocks) {
+        for (const r of (b.resources || [])) {
+          const pl = qsPlaylist(r);
+          if (pl.id && pl.id !== 'qs_pl_') playlists.push(pl);
+        }
+      }
+      return pageOf(playlists, cursor);
+    },
+    /** 歌单曲目：playlist/detail，media_resources[].entity.track_wrapper.track */
+    async playlistTracks(id, cursor) {
+      // 路由 parseTrackId 已剥离渠道前缀 qs_，传入的 raw 形如 pl_<playlistId>
+      const pid = String(id).replace(/^qs_pl_/, '').replace(/^pl_/, '');
+      const body = { playlist_id: pid };
+      const d = await jpost(QS_PLAYLIST_API + '?charge=0', body, {}, 15000);
+      const mrs = d?.media_resources || [];
+      const tracks = mrs.map(qsPlaylistTrack).filter((t) => t.id && t.id !== 'qs_');
+      return pageOf(tracks, cursor);
+    },
     async search(q, page) {
       const offset = (page - 1) * PAGE_SIZE;
       const d = await jget(
