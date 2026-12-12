@@ -1550,7 +1550,7 @@ const PLATFORMS = {
     name: '汽水音乐',
     qualities: ['128k', '320k'],
     hasLyrics: true,
-    sections: ['recommendedSongs', 'hotSongs', 'newSongs', 'soaringSongs', 'playlists'],
+    sections: ['recommendedSongs', 'hotSongs', 'newSongs', 'soaringSongs', 'randomSongs', 'playlists'],
     /** 发现页歌曲分区：映射汽水官方榜单（热歌/新歌/欧美/音乐人） */
     async discoverSongs(section, cursor) {
       const rankId = QS_RANKS[section] || QS_RANKS.recommendedSongs;
@@ -1558,6 +1558,7 @@ const PLATFORMS = {
       const ranks = d?.chart?.track_ranks || [];
       const tracks = ranks.map(qsChartTrack).filter((t) => t.id && t.id !== 'qs_');
       // 榜单一次返回 50 首，本地切片翻页（游标为偏移）
+      if (section === 'randomSongs') return randomPageOf(tracks);
       return pageOf(tracks, cursor);
     },
     /** 推荐歌单：mix 接口，解析 inner_block.resources[].entity.playlist */
@@ -1885,7 +1886,9 @@ function buildManifest(env) {
     service: {
       id: 'mireo-5in1',
       name: '消遣音源',
-      description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 / 5sing / Audius 七频道聚合，L1 + 歌词 + 榜单与歌单',
+      // version 变化可促使客户端刷新常驻缓存的 manifest（新增汽水频道后用）
+      version: '2.0.0',
+      description: '网易云 / 酷狗 / 酷我 / QQ / 咪咕 / 5sing / Audius / 汽水音乐 八频道聚合，L1 + 歌词 + 榜单与歌单',
       homepage: 'https://github.com/',
     },
     channels,
@@ -1909,6 +1912,9 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
 
+    // 请求路径诊断：记录发现页/榜单/歌单调用，排障客户端到底请求了什么（不记音频流）
+    if (path.startsWith('/v1/channels/')) diagPush(env, { req: path });
+
     if (request.method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
@@ -1922,8 +1928,10 @@ export default {
 
     if (request.method !== 'GET') return fail('method_not_allowed', '只支持 GET', 405);
 
-    /* ---- manifest（永不鉴权，供客户端探测 auth 方式） ---- */
-    if (path === '/v1/manifest') return json(buildManifest(env));
+    /* ---- manifest（永不鉴权，供客户端探测 auth 方式）----
+       禁用缓存：客户端常驻缓存 manifest 会导致新增频道/能力（如汽水排行榜）不刷新 */
+    if (path === '/v1/manifest')
+      return json(buildManifest(env), 200, { 'cache-control': 'no-store, must-revalidate' });
 
     /* ---- 诊断端点：查看最近 /lx/url 入参（排障用，读 KV） ---- */
     if (path === '/lx/diag') {
